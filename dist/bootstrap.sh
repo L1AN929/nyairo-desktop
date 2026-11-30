@@ -17,7 +17,7 @@ set -uo pipefail
 NYAIRO_ROOT="${NYAIRO_ROOT:-${HOME:-/root}/nyairo-v051}"
 NYAIRO_PROFILE="${NYAIRO_PROFILE:-${HOME:-/root}/.nyairo-rc1}"
 
-RCTAG="${NYAIRO_RCTAG:-v0.9.1}"
+RCTAG="${NYAIRO_RCTAG:-v0.9.2}"
 API_PORT="${NYAIRO_API_PORT:-8642}"
 UV_VERSION="${NYAIRO_UV_VERSION:-0.11.6}"
 SESSION_KEY="agent:main:api_server:dm:local-owner"
@@ -54,7 +54,7 @@ venv_py() { echo "$NYAIRO_ROOT/vendor/hermes/.venv/bin/python"; }
 
 TMPDIR="${TMPDIR:-/tmp}"
 GH_REPO="L1AN929/nyairo"
-REL_VERSION="${NYAIRO_RELEASE_VERSION:-v0.9.1}"
+REL_VERSION="${NYAIRO_RELEASE_VERSION:-v0.9.2}"
 
 source_version_matches() {
   python3 - "$NYAIRO_ROOT" "$REL_VERSION" <<'PY' || return 1

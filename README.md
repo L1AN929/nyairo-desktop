@@ -1,8 +1,8 @@
-# nyairo 桌面端（Windows 原生客户端 · v0.9.1）
+# nyairo 桌面端（Windows 原生客户端 · v0.9.2）
 
 <p align="center">
   <a href="https://github.com/L1AN929/nyairo"><img src="https://img.shields.io/badge/core_runtime-L1AN929%2Fnyairo-334155.svg" alt="Core Runtime"></a>
-  <a href="https://github.com/L1AN929/nyairo/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/release-v0.9.1-0284c7.svg" alt="Release v0.9.1"></a>
+  <a href="https://github.com/L1AN929/nyairo/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/release-v0.9.2-0284c7.svg" alt="Release v0.9.2"></a>
   <a href="https://nyairo.com/"><img src="https://img.shields.io/badge/website-nyairo.com-0ea5e9.svg" alt="Website"></a>
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/community-LINUX%20DO-f59e0b.svg" alt="LINUX DO"></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-1f2937.svg" alt="Apache-2.0 License">
@@ -14,9 +14,9 @@
 
 ## 快速概览
 
-- **当前预发布包**：`nyairo-0.9.1-setup.exe`（约 6.2 MB，免管理员权限安装）
-- **安装包下载与校验**：[https://nyairo.com/](https://nyairo.com/) · [GitHub Releases v0.9.1](https://github.com/L1AN929/nyairo/releases/tag/v0.9.1)
-- **后端版本**：首次部署下载并校验 `v0.9.1`。已有 WSL 实例沿用原配置，请单独升级已使用的后端。
+- **当前预发布包**：`nyairo-0.9.2-setup.exe`（约 6.2 MB，免管理员权限安装）
+- **安装包下载与校验**：[https://nyairo.com/](https://nyairo.com/) · [GitHub Releases v0.9.2](https://github.com/L1AN929/nyairo/releases/tag/v0.9.2)
+- **后端版本**：首次部署下载并校验 `v0.9.2`。从 v0.9.0 升级，请按 [WSL 后端迁移说明](https://github.com/L1AN929/nyairo/blob/v0.9.2/UPDATE.md)操作。新版启动时会为匹配的实例选中已迁移的后端，并继续使用原个人存档。
 - **开源协议**：[Apache-2.0](LICENSE)
 - **安装与数据路径**：
   - 桌面端程序：`%LOCALAPPDATA%\Programs\nyairo`
@@ -58,7 +58,7 @@ pwsh -File tools\make-icons.ps1
 # 编译无控制台窗口的原生可执行文件
 go build -ldflags "-H=windowsgui -s -w" -o nyairo.exe .
 
-# 打包 Windows 安装程序（输出至 dist\out\nyairo-0.9.1-setup.exe）
+# 打包 Windows 安装程序（输出至 dist\out\nyairo-0.9.2-setup.exe）
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 ```
 

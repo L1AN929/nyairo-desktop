@@ -156,6 +156,14 @@ func loadConfig() Config {
 		}
 	}
 
+	// Backend in-WSL in-place upgrade writes install.json with current/previous.
+	// Desktop still boots the old root (state.previous). Follow only when the
+	// state is self-consistent and no explicit override is set; replace only cfg.Root.
+	if newRoot, ok := followedCommittedRoot(cfg); ok && newRoot != cfg.Root {
+		cfg.Root = newRoot
+		needWrite = true
+	}
+
 	if needWrite {
 		_ = os.MkdirAll(filepath.Dir(path), 0o700)
 		if out, e := json.MarshalIndent(cfg, "", "  "); e == nil {

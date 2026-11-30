@@ -135,7 +135,7 @@ func (d *Desktop) runInstall() {
 		"NYAIRO_PROFILE":         d.cfg.Profile,
 		// 装的是官方发布包，不是某个 git 标签：
 		// 标签只在"从本地仓库导出"时用，普通用户走不到那条路。
-		"NYAIRO_RELEASE_VERSION": "v0.9.1",
+		"NYAIRO_RELEASE_VERSION": "v0.9.2",
 		"NYAIRO_API_PORT":        itoa(d.cfg.Port),
 	}
 
