@@ -1,8 +1,8 @@
-# nyairo 桌面端（Windows 原生客户端 · v0.9.0）
+# nyairo 桌面端（Windows 原生客户端 · v0.9.1）
 
 <p align="center">
   <a href="https://github.com/L1AN929/nyairo"><img src="https://img.shields.io/badge/core_runtime-L1AN929%2Fnyairo-334155.svg" alt="Core Runtime"></a>
-  <a href="https://github.com/L1AN929/nyairo/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/release-v0.9.0-0284c7.svg" alt="Release v0.9.0"></a>
+  <a href="https://github.com/L1AN929/nyairo/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/release-v0.9.1-0284c7.svg" alt="Release v0.9.1"></a>
   <a href="https://nyairo.com/"><img src="https://img.shields.io/badge/website-nyairo.com-0ea5e9.svg" alt="Website"></a>
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/community-LINUX%20DO-f59e0b.svg" alt="LINUX DO"></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-1f2937.svg" alt="Apache-2.0 License">
@@ -14,15 +14,16 @@
 
 ## 快速概览
 
-- **当前预发布包**：`nyairo-0.9.0-setup.exe`（约 6.2 MB，免管理员权限安装）
-- **安装包下载与校验**：[https://nyairo.com/](https://nyairo.com/) · [GitHub Releases v0.9.0](https://github.com/L1AN929/nyairo/releases/tag/v0.9.0)
+- **当前预发布包**：`nyairo-0.9.1-setup.exe`（约 6.2 MB，免管理员权限安装）
+- **安装包下载与校验**：[https://nyairo.com/](https://nyairo.com/) · [GitHub Releases v0.9.1](https://github.com/L1AN929/nyairo/releases/tag/v0.9.1)
+- **后端版本**：首次部署下载并校验 `v0.9.1`。已有 WSL 实例沿用原配置，请单独升级已使用的后端。
 - **开源协议**：[Apache-2.0](LICENSE)
 - **安装与数据路径**：
   - 桌面端程序：`%LOCALAPPDATA%\Programs\nyairo`
   - 桌面端配置与日志：`%LOCALAPPDATA%\nyairo\config.json`、`%LOCALAPPDATA%\nyairo\desktop.log`
   - 个体数据与长期记忆：WSL 2（Ubuntu）内的 `~/.nyairo`（卸载或升级桌面端不会改动个人数据）
 
-### v0.9.0 桌面端体验要点
+### v0.9.0 引入的桌面端能力
 
 | 模块 | 能力与变化 |
 | :--- | :--- |
@@ -48,7 +49,7 @@
 
 ### 1. 编译桌面端与打包安装程序
 
-在项目根目录下使用 Go（1.22+）与 Inno Setup 6 构建：
+在项目根目录下使用 Go 1.27.1与 Inno Setup 6 构建：
 
 ```powershell
 # 如需在修改品牌图标后重新生成 assets\icon.ico、assets\tray.png 与 rsrc.syso
@@ -57,7 +58,7 @@ pwsh -File tools\make-icons.ps1
 # 编译无控制台窗口的原生可执行文件
 go build -ldflags "-H=windowsgui -s -w" -o nyairo.exe .
 
-# 打包 Windows 安装程序（输出至 dist\out\nyairo-0.9.0-setup.exe）
+# 打包 Windows 安装程序（输出至 dist\out\nyairo-0.9.1-setup.exe）
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 ```
 

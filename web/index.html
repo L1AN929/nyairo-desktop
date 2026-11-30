@@ -2664,7 +2664,7 @@ details.her-story-axis[open] > summary .axis-fold-hint::after { content: '收起
             </span>
           </span>
         </span>
-        <span class="ver-pill" id="verLabel">0.9.0</span>
+        <span class="ver-pill" id="verLabel">0.9.1</span>
       </div>
     </div>
 
@@ -6774,11 +6774,11 @@ details.her-story-axis[open] > summary .axis-fold-hint::after { content: '收起
               <!-- 软件版本更新 -->
               <div class="row">
                 <div class="main2">
-                  <div class="t">软件版本 <span id="updCur">0.9.0</span> · <span id="updPhase">本地独立版</span></div>
-                  <div class="d" id="updHint">当前运行已校验的本地 v0.9.0 完整发行包。</div>
+                  <div class="t">软件版本 <span id="updCur">0.9.1</span> · <span id="updPhase">本地独立版</span></div>
+                  <div class="d" id="updHint">安装向导使用 v0.9.1 后端。已安装实例以本地运行环境为准。</div>
                 </div>
                 <div class="rt">
-                  <span class="tag ok" id="updLatest">v0.9.0</span>
+                  <span class="tag ok" id="updLatest">v0.9.1</span>
                   <button class="btn sm" id="btnUpdCheck" type="button">检查更新</button>
                   <button class="btn sm pri" id="btnUpdDownload" type="button" style="display:none">下载更新</button>
                   <button class="btn sm pri" id="btnUpdInstall" type="button" style="display:none">安装并重启</button>
@@ -6860,7 +6860,7 @@ details.her-story-axis[open] > summary .axis-fold-hint::after { content: '收起
                   </div>
                   <div class="field-grid">
                     <div class="field"><label for="fPort">本地服务端口</label><input type="number" id="fPort"></div>
-                    <div class="field"><label>当前运行摘要</label><div class="hintline" style="padding-top:6px">版本 <span id="aboutVer">0.9.0</span> · <span id="aboutRoot">—</span> · <span id="aboutProfile">—</span></div></div>
+                    <div class="field"><label>当前运行摘要</label><div class="hintline" style="padding-top:6px">版本 <span id="aboutVer">0.9.1</span> · <span id="aboutRoot">—</span> · <span id="aboutProfile">—</span></div></div>
                   </div>
                 </div>
               </div>
@@ -6959,7 +6959,7 @@ details.her-story-axis[open] > summary .axis-fold-hint::after { content: '收起
                 </span>
                 <div>
                   <h3 class="kz-title">安装 nyairo</h3>
-                  <div class="kz-sub" id="instNativeVerSub">v0.9.0 · 本地桌面客户端</div>
+                  <div class="kz-sub" id="instNativeVerSub">v0.9.1 · 本地桌面客户端</div>
                 </div>
               </div>
               <button class="btn sm" id="btnBackFromInstall" type="button" style="display:none">返回</button>
@@ -9153,7 +9153,7 @@ async function renderV05Overview(d){
   if(!dayOnline || !wData){
     const warmingUp = !!(d.available && (Date.now() - v05BootStartedAt < 10000));
     setText('herSceneHeadline', warmingUp ? (Ident.name + '的世界正在唤醒…') : (Ident.name + '的世界服务尚未就绪'));
-    setText('herWhereLine', d.available ? '本地世界服务正在启动中' : 'v0.9.0 世界模块未连接');
+    setText('herWhereLine', d.available ? '本地世界服务正在启动中' : 'v0.9.1 世界模块未连接');
     setText('sidePoseSub', warmingUp ? '世界正在启动…' : '世界服务待连接');
     setText('navEmHer', warmingUp ? '启动中' : '待连接');
     const ambEl = $('homeAmbientLine');
@@ -14606,8 +14606,8 @@ const UPD_LABEL = {
 let updTimer = null;
 function renderUpdate(u){
   if(!u) return;
-  setText('updCur', u.current || $('verLabel').textContent || '0.9.0');
-  setText('updLatest', u.latest || 'v0.9.0');
+  setText('updCur', u.current || $('verLabel').textContent || '0.9.1');
+  setText('updLatest', u.latest || 'v0.9.1');
   $('updLatest').className = 'tag ' + (u.available ? 'warn' : 'ok');
   setText('updPhase', UPD_LABEL[u.phase] || u.phase || '本地独立版');
   const bar = $('updBar');
@@ -14620,7 +14620,7 @@ function renderUpdate(u){
     bar.style.display = 'none';
   }
   const hint = $('updHint');
-  if(u.phase === 'unconfigured') hint.textContent = '当前运行已校验的本地 v0.9.0 完整发行包。';
+  if(u.phase === 'unconfigured') hint.textContent = '安装向导使用 v0.9.1 后端。已安装实例以本地运行环境为准。';
   else if(u.phase === 'error') hint.textContent = '检查失败：' + (u.error || '未知原因');
   else if(u.phase === 'available') hint.textContent = u.notes || ('发现新版本 ' + u.latest);
   else if(u.phase === 'uptodate') hint.textContent = '当前已是最新版本 ' + (u.current || '');
@@ -14709,7 +14709,7 @@ $('btnDiagnose').addEventListener('click', async () => {
 async function loadAbout(){
   try{
     const [v, c] = await Promise.all([jget('/api/version'), jget('/api/config')]);
-    setText('aboutVer', v.version || '0.9.0');
+    setText('aboutVer', v.version || '0.9.1');
     setText('aboutRoot', (c.config && c.config.root) || '—');
     setText('aboutProfile', (c.config && c.config.profile) || '—');
   }catch(e){}
@@ -16430,7 +16430,7 @@ async function loadNativeSetupInfo(){
       $('swSetupAutostart').setAttribute('aria-checked', String(!!info.autostart));
     }
     if(info.already_installed){
-      setText('setupProgMeta', '当前已安装 v' + (info.version || '0.9.0'));
+      setText('setupProgMeta', '当前已安装 v' + (info.version || '0.9.1'));
       if($('btnRunNativeSetup')) $('btnRunNativeSetup').textContent = '重新安装';
       if($('btnLaunchAfterSetup')) $('btnLaunchAfterSetup').style.display = '';
     }else{

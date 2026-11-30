@@ -16,8 +16,8 @@ set -uo pipefail
 # ── 路径（全部可覆盖，默认跟随当前 WSL 用户 $HOME）───────────────
 NYAIRO_ROOT="${NYAIRO_ROOT:-${HOME:-/root}/nyairo-v051}"
 NYAIRO_PROFILE="${NYAIRO_PROFILE:-${HOME:-/root}/.nyairo-rc1}"
-NYAIRO_REPO="${NYAIRO_REPO:-/mnt/d/nyairo-rc1-body-backend}"
-RCTAG="${NYAIRO_RCTAG:-v0.9.0}"
+
+RCTAG="${NYAIRO_RCTAG:-v0.9.1}"
 API_PORT="${NYAIRO_API_PORT:-8642}"
 UV_VERSION="${NYAIRO_UV_VERSION:-0.11.6}"
 SESSION_KEY="agent:main:api_server:dm:local-owner"
@@ -35,7 +35,7 @@ find_tool() {
   return 1
 }
 
-UV=$(find_tool uv "$HOME/.local/bin/uv" /root/.local/bin/uv /usr/local/bin/uv) || true
+UV=$(find_tool uv "$HOME/.local/bin/uv" /usr/local/bin/uv) || true
 GIT_EXE=$(find_tool git.exe "/mnt/c/Program Files/Git/cmd/git.exe" "/mnt/c/Program Files (x86)/Git/cmd/git.exe") || true
 
 emit() { printf '{"step":"%s","status":"%s","detail":"%s"}\n' "$1" "$2" "${3:-}"; }
@@ -54,10 +54,32 @@ venv_py() { echo "$NYAIRO_ROOT/vendor/hermes/.venv/bin/python"; }
 
 TMPDIR="${TMPDIR:-/tmp}"
 GH_REPO="L1AN929/nyairo"
-REL_VERSION="${NYAIRO_RELEASE_VERSION:-v0.9.0}"
+REL_VERSION="${NYAIRO_RELEASE_VERSION:-v0.9.1}"
 
+source_version_matches() {
+  python3 - "$NYAIRO_ROOT" "$REL_VERSION" <<'PY' || return 1
+import json, sys
+root, want = sys.argv[1], sys.argv[2]
+if not root or not want:
+    sys.exit(1)
+try:
+    with open(root + '/MANIFEST.json') as f:
+        manifest = json.load(f)
+    with open(root + '/scripts/release.json') as f:
+        release = json.load(f)
+except Exception:
+    sys.exit(1)
+def norm(v):
+    return v[1:] if isinstance(v, str) and v.startswith('v') else v
+w = norm(want)
+m = norm(manifest.get('version') if isinstance(manifest, dict) else None)
+r = norm(release.get('version') if isinstance(release, dict) else None)
+sys.exit(0 if m == w and r == w else 1)
+PY
+}
 step_source() {
   if [ -f "$NYAIRO_ROOT/scripts/verify_manifest.py" ]; then
+    source_version_matches || die source "已存在源码版本不匹配，请使用不同的 NYAIRO_ROOT"
     emit source ok "已存在，跳过"
     return 0
   fi
@@ -75,6 +97,7 @@ step_source() {
       || die source "git archive 失败"
     tar -xf "$tarp" -C "$NYAIRO_ROOT" || die source "解压失败"
     rm -f "$tarp"
+    source_version_matches || die source "源码版本不匹配"
     emit source ok "本地导出：$(find "$NYAIRO_ROOT" -type f | wc -l) 个文件"
     return 0
   fi
@@ -90,31 +113,7 @@ step_source() {
   if ! curl -fsSL --retry 3 --connect-timeout 20 -o "$zip" "$base/nyairo-$REL_VERSION.zip" \
      || ! curl -fsSL --retry 3 --connect-timeout 20 -o "$sha_file" "$base/nyairo-$REL_VERSION.zip.sha256"; then
     rm -f "$zip" "$sha_file"
-    if [ -d "$NYAIRO_REPO" ] && [ -f "$NYAIRO_REPO/scripts/verify_manifest.py" ]; then
-      emit source running "远端 $REL_VERSION 尚未就绪，从本地仓库同步 ($NYAIRO_REPO)…"
-      tar -C "$NYAIRO_REPO" \
-        --exclude='.git' \
-        --exclude='__pycache__' \
-        --exclude='.pytest_cache' \
-        --exclude='vendor/hermes/.venv' \
-        -cf - . | tar -C "$NYAIRO_ROOT" -xf - \
-        || die source "从本地仓库同步失败"
-      [ -f "$NYAIRO_ROOT/scripts/verify_manifest.py" ] \
-        || die source "同步后找不到 scripts/verify_manifest.py"
-      emit source ok "本地仓库同步：$(find "$NYAIRO_ROOT" -type f | wc -l) 个文件"
-      return 0
-    fi
-    if [ "$REL_VERSION" != "v0.8.0" ]; then
-      REL_VERSION="v0.8.0"
-      base="https://github.com/$GH_REPO/releases/download/$REL_VERSION"
-      emit source running "远端包尚未就绪，回退尝试下载 $REL_VERSION…"
-      curl -fsSL --retry 3 --connect-timeout 20 -o "$zip" \
-          "$base/nyairo-$REL_VERSION.zip" || die source "下载失败"
-      curl -fsSL --retry 3 --connect-timeout 20 -o "$sha_file" \
-          "$base/nyairo-$REL_VERSION.zip.sha256" || die source "下载校验文件失败"
-    else
-      die source "下载失败"
-    fi
+    die source "下载 $REL_VERSION 失败，未安装其他版本"
   fi
 
   emit source running "校验…"
@@ -174,6 +173,8 @@ PYEOF
 
   [ -f "$NYAIRO_ROOT/scripts/verify_manifest.py" ] \
     || die source "解压后找不到 scripts/verify_manifest.py"
+  source_version_matches || die source "校验失败"
+  python3 -B "$NYAIRO_ROOT/scripts/verify_manifest.py" >/dev/null || die source "校验失败"
   emit source ok "$REL_VERSION：$(find "$NYAIRO_ROOT" -type f | wc -l) 个文件"
 }
 
