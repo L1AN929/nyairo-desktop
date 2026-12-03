@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	webview2 "github.com/jchv/go-webview2"
 	"github.com/getlantern/systray"
+	webview2 "github.com/jchv/go-webview2"
 )
 
 var (
@@ -23,8 +23,8 @@ var (
 	startRoute   string // setup / uninstall / install：启动时直达对应原生向导视图
 
 	gApp         *appCtx
-	gWin      webview2.WebView
-	gWinMu    sync.Mutex
+	gWin         webview2.WebView
+	gWinMu       sync.Mutex
 	winOpenCh    = make(chan string, 1)
 	quitCh       = make(chan struct{})
 	quitOnce     sync.Once
@@ -491,10 +491,84 @@ func trayReady(url string) {
 	}()
 }
 
+// parseNativeArgs 解析仅本次实验使用的原生后端入口：
+//
+//	--native                              显式选择原生模式（路径仍来自 config/env）
+//	--native-backend <abs> / --native-root <abs>   后端根（Windows 绝对路径）
+//	--native-profile <abs>                临时档案（Windows 绝对路径）
+//
+// 这些值只在本次进程内生效，不会写回用户 config.json。
+func parseNativeArgs(args []string) {
+	take := func(i *int) (string, bool) {
+		if *i+1 >= len(args) {
+			return "", false
+		}
+		*i++
+		return args[*i], true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--native":
+			gNativeCLIFlag = true
+		case a == "--native-backend" || a == "--native-root":
+			if v, ok := take(&i); ok {
+				gNativeCLIRoot = v
+			}
+		case strings.HasPrefix(a, "--native-backend="):
+			gNativeCLIRoot = strings.TrimPrefix(a, "--native-backend=")
+		case strings.HasPrefix(a, "--native-root="):
+			gNativeCLIRoot = strings.TrimPrefix(a, "--native-root=")
+		case a == "--native-profile":
+			if v, ok := take(&i); ok {
+				gNativeCLIProfile = v
+			}
+		case strings.HasPrefix(a, "--native-profile="):
+			gNativeCLIProfile = strings.TrimPrefix(a, "--native-profile=")
+		case a == "--native-migrate":
+			gNativeMigrateMode = true
+		case a == "--native-migrate-apply":
+			gNativeMigrateMode = true
+			gNativeMigrateApply = true
+		case a == "--migrate-source-profile":
+			if v, ok := take(&i); ok {
+				gNativeMigrateSourceProfile = v
+			}
+		case strings.HasPrefix(a, "--migrate-source-profile="):
+			gNativeMigrateSourceProfile = strings.TrimPrefix(a, "--migrate-source-profile=")
+		case a == "--migrate-source-day":
+			if v, ok := take(&i); ok {
+				gNativeMigrateSourceDayRoot = v
+			}
+		case strings.HasPrefix(a, "--migrate-source-day="):
+			gNativeMigrateSourceDayRoot = strings.TrimPrefix(a, "--migrate-source-day=")
+		case a == "--migrate-target-profile":
+			if v, ok := take(&i); ok {
+				gNativeMigrateTargetProfile = v
+			}
+		case strings.HasPrefix(a, "--migrate-target-profile="):
+			gNativeMigrateTargetProfile = strings.TrimPrefix(a, "--migrate-target-profile=")
+		case a == "--migrate-target-day":
+			if v, ok := take(&i); ok {
+				gNativeMigrateTargetDayRoot = v
+			}
+		case strings.HasPrefix(a, "--migrate-target-day="):
+			gNativeMigrateTargetDayRoot = strings.TrimPrefix(a, "--migrate-target-day=")
+		}
+	}
+}
+
 func main() {
 	// 必须在创建任何窗口之前声明 DPI 感知，否则 125%/150% 屏幕上
 	// 整个界面会被位图拉伸，文字发虚。
 	enableDPIAwareness()
+
+	parseNativeArgs(os.Args[1:])
+
+	// 离线迁移是纯命令行入口：不创建窗口、不碰单实例、不启动网关。
+	if gNativeMigrateMode {
+		os.Exit(runNativeMigrateCLI())
+	}
 
 	// 若当前文件名本身是安装包（如 nyairo-0.7.0-setup.exe），默认进入原生无边框安装向导
 	if exe, err := os.Executable(); err == nil {

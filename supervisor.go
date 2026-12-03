@@ -129,7 +129,14 @@ func (sv *Supervisor) watch(gen int64) {
 
 // runOnce 起一次，等端口就绪，然后等它退出。返回运行秒数。
 func (sv *Supervisor) runOnce(gen int64) int {
+	if sv.cfg.isNative() {
+		return sv.runNativeOnce(gen)
+	}
 	ensureV05Runtime(sv.cfg, sv.logf)
+	if sv.isStale(gen) {
+		// 启动准备期间已经收到退出请求：别再拉起网关，交给 Stop 收尾。
+		return 0
+	}
 
 	logPath := filepath.Join(sv.logDir, "gateway.log")
 	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -204,15 +211,178 @@ func (sv *Supervisor) runOnce(gen int64) int {
 
 	<-exited
 	elapsed := int(time.Since(sv.svc.started).Seconds())
-	sv.mu.RLock()
-	stale := sv.stopping || sv.gen != gen
-	sv.mu.RUnlock()
-	if stale {
+	if sv.isStale(gen) {
 		return elapsed
 	}
 	sv.clean() // 它自己退了，可能还有 owner 子进程
 	sv.setStatus("stopped", "")
 	return elapsed
+}
+
+// nativeGatewayReadyTimeout 是原生网关就绪的上界，与 Hermes 自身 300s 的主启动
+// 窗口对齐。干净 Windows 客体上一次真实的冷启动可在 204s 才监听（宿主新档约
+// 5.91s、冷字节码约 16.9s）；原先固定的 120s 会把仍在正常启动的子进程判成超时
+// 并重启。这个上界只延长仍在启动的子进程，提前退出/失败仍按原样报告，不包成 ready。
+const nativeGatewayReadyTimeout = 300 * time.Second
+
+// nativeGatewayReadyPollInterval 保持既有的 800ms 就绪探测周期。
+const nativeGatewayReadyPollInterval = 800 * time.Millisecond
+
+type nativeReadyState int
+
+const (
+	nativeReadyNo     nativeReadyState = iota // 到达上界仍未监听
+	nativeReadyYes                            // 端口已就绪
+	nativeReadyStale                          // 关窗/换代，本代已被放弃
+	nativeReadyExited                         // 就绪前进程已退出
+)
+
+// waitNativeGatewayReady 按既有周期等待原生网关端口就绪。每个周期先看代次和提前
+// 退出，再探测端口：关窗最多等一个周期就会返回 stale，不会等满上界；已经退出的
+// 进程直接报 exited，绝不因为上界放宽而被当成 ready。
+//
+// 时间、休眠与探测都通过参数注入：生产路径传真实时间与 portOpen，测试用可控
+// 时钟把“204s 才监听”推进到旧窗口之外，无需真的等待 300 秒。
+func waitNativeGatewayReady(
+	deadline time.Time,
+	now func() time.Time,
+	sleep func(time.Duration),
+	probe func() bool,
+	stale func() bool,
+	exited func() bool,
+) nativeReadyState {
+	for now().Before(deadline) {
+		if stale != nil && stale() {
+			return nativeReadyStale
+		}
+		if exited != nil && exited() {
+			return nativeReadyExited
+		}
+		if probe != nil && probe() {
+			return nativeReadyYes
+		}
+		sleep(nativeGatewayReadyPollInterval)
+	}
+	return nativeReadyNo
+}
+
+// runNativeOnce 是原生后台的一次托管：前台跑 windows_runtime.py gateway，
+// Go 负责父进程、端口健康检查与退出回收。协议仍是对外不变的本地 HTTP/SSE。
+func (sv *Supervisor) runNativeOnce(gen int64) int {
+	ensureV05RuntimeCtx(sv.cfg, sv.logf, func() bool { return sv.isStale(gen) })
+	if sv.isStale(gen) {
+		// Day 启动与退出交错：本次启动已被放弃或已由 Stop 负责回收，不再起网关。
+		return 0
+	}
+
+	logPath := filepath.Join(sv.logDir, "gateway.log")
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		sv.setStatus("failed", "LOG_OPEN_FAILED")
+		return 0
+	}
+	defer lf.Close()
+	fmt.Fprintf(lf, "\n=== native gateway start %s ===\n", time.Now().Format(time.RFC3339))
+
+	spec, specErr := nativeGatewaySpec(sv.cfg)
+	if specErr != nil {
+		sv.setStatus("failed", "NATIVE_RUNTIME_MISMATCH: "+shortErr(specErr))
+		sv.logf("native gateway unavailable: %v", specErr)
+		return 0
+	}
+	env, envErr := nativeGatewayEnv(sv.cfg)
+	if envErr != nil {
+		sv.setStatus("failed", "NATIVE_ENV_FAILED: "+shortErr(envErr))
+		sv.logf("native gateway env failed: %v", envErr)
+		return 0
+	}
+
+	cmd := exec.Command(spec.Exe, spec.Args...)
+	cmd.Dir = spec.Dir
+	cmd.Env = env
+	cmd.Stdout = lf
+	cmd.Stderr = lf
+	hideWindow(cmd)
+
+	if err := cmd.Start(); err != nil {
+		sv.setStatus("failed", "START_FAILED: "+shortErr(err))
+		return 0
+	}
+	pid := cmd.Process.Pid
+	// 只记录己方进程；下次启动/退出按这条记录精确回收，绝不按名字扫描。
+	writeNativePidRecord(sv.logDir, nativePidRecord{PID: pid, Python: spec.Exe})
+
+	sv.svc.mu.Lock()
+	sv.svc.status = "starting"
+	sv.svc.pid = pid
+	sv.svc.started = time.Now()
+	sv.svc.mu.Unlock()
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	state := waitNativeGatewayReady(
+		time.Now().Add(nativeGatewayReadyTimeout),
+		time.Now,
+		time.Sleep,
+		func() bool { return portOpen(sv.cfg.Port) },
+		func() bool { return sv.isStale(gen) },
+		func() bool {
+			select {
+			case <-exited:
+				return true
+			default:
+				return false
+			}
+		},
+	)
+	switch state {
+	case nativeReadyStale:
+		// 关窗/换代：Stop 已负责回收本代，这里不改写状态，也不碰别的入口。
+		return 0
+	case nativeReadyExited:
+		if sv.isStale(gen) {
+			return 0 // 等待与关窗交错：Stop 已回收，不把 stopped 改成 failed。
+		}
+		sv.setStatus("failed", "EXITED_BEFORE_READY")
+		if rec, ok := readNativePidRecord(sv.logDir); ok && rec.PID == pid {
+			removeNativePidRecord(sv.logDir)
+		}
+		return 0
+	case nativeReadyNo:
+		if sv.isStale(gen) {
+			return 0 // 到达上界的同一刻关窗：同样交给 Stop 收尾。
+		}
+		sv.setStatus("degraded", "PORT_TIMEOUT")
+		sv.clean()
+		return 0
+	}
+
+	sv.setStatus("ready", "")
+	sv.logf("native gateway ready (pid %d, port %d)", pid, sv.cfg.Port)
+
+	<-exited
+	if rec, ok := readNativePidRecord(sv.logDir); ok && rec.PID == pid {
+		removeNativePidRecord(sv.logDir)
+	}
+	elapsed := int(time.Since(sv.svc.started).Seconds())
+	if sv.isStale(gen) {
+		return elapsed
+	}
+	sv.setStatus("stopped", "")
+	return elapsed
+}
+
+// isStale 报告当前接入代次是否已被 Stop/Restart 作废（退出或换代）。
+// 未 Start 过的 Supervisor 允许被直接调用一次（单元测试的 runNativeOnce 路径），
+// 此时 started=false，不按代次判过期。
+func (sv *Supervisor) isStale(gen int64) bool {
+	sv.mu.RLock()
+	defer sv.mu.RUnlock()
+	if sv.stopping {
+		return true
+	}
+	return sv.started && sv.gen != gen
 }
 
 func (sv *Supervisor) stopInternal(stopV05 bool) {
@@ -259,6 +429,11 @@ func (sv *Supervisor) Restart() {
 //
 // 所以用「hermes ... gateway run」这个更具体的组合做匹配。
 func (sv *Supervisor) clean() {
+	if sv.cfg.isNative() {
+		// 只回收 pid 记录里、映像仍是后端解释器的那个进程树。
+		reapNativeGatewayRecord(sv.logDir)
+		return
+	}
 	hermes := sv.cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
 	owner := sv.cfg.Profile + "/chiyo"
 	p1 := shellQuote(hermes)
@@ -280,6 +455,18 @@ func (sv *Supervisor) clean() {
 
 // residualProcesses 返回还活着的她的进程（启动前自检用）。
 func (sv *Supervisor) residualProcesses() []string {
+	if sv.cfg.isNative() {
+		// 不扫描系统进程表；只看自己上次写下的 pid 记录，并且核对映像。
+		rec, ok := readNativePidRecord(sv.logDir)
+		if !ok {
+			return nil
+		}
+		if nativeProcessMatchesImage(rec.PID, rec.Python) {
+			return []string{fmt.Sprintf("native gateway pid=%d (%s)", rec.PID, rec.Python)}
+		}
+		removeNativePidRecord(sv.logDir)
+		return nil
+	}
 	hermes := sv.cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
 	out, _ := runBash(sv.cfg.Distro,
 		"pgrep -af "+shellQuote(hermes)+" 2>/dev/null || echo NONE", 8*time.Second)

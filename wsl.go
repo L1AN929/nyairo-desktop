@@ -77,6 +77,16 @@ func listDistros() ([]string, error) {
 func detectWSLEnv(cfg Config) WSLEnv {
 	env := WSLEnv{Current: cfg.Distro}
 
+	// 原生 Windows 后台不使用 WSL：这里直接返回，绝不能为了“看一眼环境”
+	// 去启动 wsl.exe（设置页每 60 秒刷新一次会持续泄漏 WSL 进程）。
+	if cfg.isNative() {
+		return WSLEnv{
+			Available: false,
+			Current:   "原生 Windows 后台",
+			CurrentOK: true,
+		}
+	}
+
 	names, err := listDistros()
 	if err != nil {
 		env.Error = "调用 wsl.exe 失败：" + shortErr(err)

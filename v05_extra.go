@@ -336,14 +336,20 @@ func (d *Desktop) registerV05ExtraRoutes(mux *http.ServeMux) {
 					return
 				}
 			}
-			stopCmd := fmt.Sprintf(
-				"PYTHONPATH=%s %s %s stop --root %s 2>/dev/null || true",
-				shellQuote(d.cfg.Root),
-				shellQuote(d.cfg.Root+"/vendor/hermes/.venv/bin/python"),
-				shellQuote(d.cfg.Root+"/scripts/usable_day.py"),
-				shellQuote(d.cfg.DayRoot),
-			)
-			out, _ := runBash(d.cfg.Distro, stopCmd, 10*time.Second)
+			var out string
+			if d.cfg.isNative() {
+				out, _ = runV05Python(d.cfg, d.cfg.Root+"/scripts/usable_day.py",
+					[]string{"stop", "--root", d.cfg.DayRoot}, 10*time.Second, false)
+			} else {
+				stopCmd := fmt.Sprintf(
+					"PYTHONPATH=%s %s %s stop --root %s 2>/dev/null || true",
+					shellQuote(d.cfg.Root),
+					shellQuote(d.cfg.Root+"/vendor/hermes/.venv/bin/python"),
+					shellQuote(d.cfg.Root+"/scripts/usable_day.py"),
+					shellQuote(d.cfg.DayRoot),
+				)
+				out, _ = runBash(d.cfg.Distro, stopCmd, 10*time.Second)
+			}
 			var res map[string]any
 			if json.Unmarshal([]byte(strings.TrimSpace(out)), &res) == nil && res != nil {
 				writeJSON(w, 200, res)
@@ -397,10 +403,20 @@ func (d *Desktop) registerV05ExtraRoutes(mux *http.ServeMux) {
 					"max_req":  maxReq,
 				})
 
-				pyBin := cfgSnap.Root + "/vendor/hermes/.venv/bin/python"
-				cmd := fmt.Sprintf("NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PYTHONPATH=%s %s -c %s",
-					shellQuote(cfgSnap.Root), shellQuote(pyBin), shellQuote(winPy))
-				out, runErr := runBash(cfgSnap.Distro, cmd, time.Duration(dur+45)*time.Second)
+				var out string
+				var runErr error
+				if cfgSnap.isNative() {
+					out, runErr = runNativePython(cfgSnap, []string{"-c", winPy},
+						time.Duration(dur+45)*time.Second, map[string]string{
+							"NO_PROXY": "127.0.0.1,localhost,::1",
+							"no_proxy": "127.0.0.1,localhost,::1",
+						})
+				} else {
+					pyBin := cfgSnap.Root + "/vendor/hermes/.venv/bin/python"
+					cmd := fmt.Sprintf("NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PYTHONPATH=%s %s -c %s",
+						shellQuote(cfgSnap.Root), shellQuote(pyBin), shellQuote(winPy))
+					out, runErr = runBash(cfgSnap.Distro, cmd, time.Duration(dur+45)*time.Second)
+				}
 
 				res := map[string]any{"finished_at": time.Now().Format(time.RFC3339)}
 				lines := strings.Split(strings.TrimSpace(out), "\n")

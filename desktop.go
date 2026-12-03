@@ -1487,6 +1487,14 @@ func (d *Desktop) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if cerr != nil {
 			out["chiyo_error"] = errText(cerr)
 		}
+		if d.cfg.isNative() {
+			// 原生实验模式：把缺失的后端材料直接说清楚，避免界面停在“没反应”。
+			if _, err := d.cfg.nativePythonExe(); err != nil {
+				out["native_error"] = errText(err)
+			} else if _, err := d.cfg.nativeGatewayEntry(); err != nil {
+				out["native_error"] = errText(err)
+			}
+		}
 		writeJSON(w, 200, out)
 
 	case http.MethodPost:
@@ -1501,6 +1509,10 @@ func (d *Desktop) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 		if p.Paths != nil {
 			cfg := *p.Paths
+			// 界面 GET 回来的 Config 里带有 runtime；老界面不送时沿用当前模式，避免静默切回 WSL。
+			if cfg.Runtime == "" {
+				cfg.Runtime = d.cfg.Runtime
+			}
 			if cfg.Distro == "" {
 				cfg.Distro = d.cfg.Distro
 			}
@@ -1513,7 +1525,25 @@ func (d *Desktop) handleConfig(w http.ResponseWriter, r *http.Request) {
 			if cfg.EditorPort <= 0 {
 				cfg.EditorPort = d.cfg.EditorPort
 			}
-			if err := validateWSLDistro(cfg.Distro); err != nil {
+			if cfg.isNative() {
+				cfg.Distro = ""
+				if err := validateNativePath("后端根", cfg.Root); err != nil {
+					errs = append(errs, err.Error())
+				} else if err := validateNativePath("档案目录", cfg.Profile); err != nil {
+					errs = append(errs, err.Error())
+				} else if cfg.DayRoot != "" {
+					if err := validateNativePath("DayRoot", cfg.DayRoot); err != nil {
+						errs = append(errs, err.Error())
+					}
+				}
+				if len(errs) == 0 {
+					if err := saveConfig(cfg); err != nil {
+						errs = append(errs, "保存路径失败："+shortErr(err))
+					} else {
+						d.cfg = cfg
+					}
+				}
+			} else if err := validateWSLDistro(cfg.Distro); err != nil {
 				errs = append(errs, err.Error())
 			} else if err := validateWSLPosixPath(cfg.Root); err != nil {
 				errs = append(errs, "Root "+err.Error())
@@ -1529,7 +1559,10 @@ func (d *Desktop) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.Model != nil {
 			var writeErr error
-			if strings.Contains(d.cfg.Profile, `:\`) {
+			if d.cfg.isNative() {
+				// 原生后台有完整 venv/yaml，走同一份只改 model 段的实现，保留其它键。
+				writeErr = d.cfg.WriteModel(*p.Model, p.APIKey)
+			} else if strings.Contains(d.cfg.Profile, `:\`) {
 				localYAML := fmt.Sprintf("model:\n  default: %q\n  provider: %q\n  base_url: %q\n",
 					p.Model.Model, p.Model.Provider, p.Model.BaseURL)
 				writeErr = os.WriteFile(filepath.Join(d.cfg.Profile, "config.yaml"), []byte(localYAML), 0o600)

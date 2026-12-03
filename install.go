@@ -7,9 +7,11 @@ package main
 //   把它们原样保留，Go 只负责调用与报告，避免两套实现漂移。
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -120,6 +122,10 @@ func (d *Desktop) handleInstall(w http.ResponseWriter, r *http.Request) {
 
 // runInstall 逐步执行 bootstrap，把每一步的结果写进 gInstall。
 func (d *Desktop) runInstall() {
+	if d.cfg.isNative() {
+		d.runInstallNative()
+		return
+	}
 	script, err := bootstrapScript(d.cfg)
 	if err != nil {
 		gInstall.mu.Lock()
@@ -166,6 +172,91 @@ func (d *Desktop) runInstall() {
 		// 装好了：重启网关并让主管接管
 		go d.sup.Reconfigure(d.cfg)
 	}
+}
+
+// runInstallNative 用核心提供的 bootstrap_windows.ps1 准备原生解释器与中性档案。
+// 只调用 PowerShell 脚本本身；不把任何 Linux shell 命令交给 cmd/PowerShell。
+func (d *Desktop) runInstallNative() {
+	fail := func(step, detail string) {
+		gInstall.set(step, "fail", detail)
+		gInstall.mu.Lock()
+		gInstall.running = false
+		gInstall.status = "fail"
+		gInstall.err = "步骤 " + step + " 失败"
+		gInstall.mu.Unlock()
+	}
+
+	script := nativeBootstrapScriptFor(d.cfg.Root)
+	if st, err := os.Stat(script); err != nil || st.IsDir() {
+		fail("source", "找不到 bootstrap_windows.ps1："+script+"（原生后端尚未提供）")
+		return
+	}
+	ps, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		ps, err = exec.LookPath("pwsh.exe")
+	}
+	if err != nil || ps == "" {
+		fail("source", "找不到 PowerShell（powershell.exe / pwsh.exe）")
+		return
+	}
+
+	gInstall.set("source", "running", "准备原生解释器与配置…")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ps, nativeBootstrapArgs(script, d.cfg.Profile)...)
+	cmd.Dir = nativeRootDir(d.cfg.Root)
+	cmd.Env = nativeEnv(d.cfg, map[string]string{
+		"NYAIRO_ROOT":     nativeRootDir(d.cfg.Root),
+		"NYAIRO_PROFILE":  filepath.Clean(strings.TrimSpace(d.cfg.Profile)),
+		"NYAIRO_API_PORT": itoa(d.cfg.Port),
+	})
+	hideWindow(cmd)
+	out, runErr := cmd.CombinedOutput()
+	text := cleanNativeOutput(out)
+	if runErr != nil || ctx.Err() == context.DeadlineExceeded {
+		reason := firstLineOr(text, shortErr(runErr))
+		if ctx.Err() == context.DeadlineExceeded {
+			reason = "准备超时（15 分钟）"
+		}
+		fail("source", reason)
+		return
+	}
+
+	// 这一步脚本一次完成解释器/依赖/档案/绑定；逐项标记为完成，保持界面进度语义不变。
+	for _, step := range []string{"source", "deps", "profile", "binding"} {
+		gInstall.set(step, "ok", "由 bootstrap_windows.ps1 完成")
+	}
+
+	gInstall.set("start", "running", "启动原生网关…")
+	if d.sup != nil {
+		d.sup.Reconfigure(d.cfg)
+	}
+	ready := false
+	for i := 0; i < 120; i++ {
+		if portOpen(d.cfg.Port) {
+			ready = true
+			break
+		}
+		time.Sleep(750 * time.Millisecond)
+	}
+	if !ready {
+		fail("start", "端口 "+itoa(d.cfg.Port)+" 未就绪")
+		return
+	}
+	gInstall.set("start", "ok", "原生网关已就绪")
+
+	gInstall.set("verify", "running", "检查档案…")
+	if _, err := os.Stat(filepath.Join(filepath.Clean(strings.TrimSpace(d.cfg.Profile)), "chiyo", "config.json")); err != nil {
+		fail("verify", "档案配置不存在")
+		return
+	}
+	gInstall.set("verify", "ok", "完成")
+
+	gInstall.mu.Lock()
+	gInstall.running = false
+	gInstall.status = "ok"
+	gInstall.detail = "全部完成"
+	gInstall.mu.Unlock()
 }
 
 func runBootstrapStep(distro, script, step string, env map[string]string) (string, error) {

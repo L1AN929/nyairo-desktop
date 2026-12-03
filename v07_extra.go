@@ -4285,10 +4285,10 @@ func scrubPartnerV04BuilderTryLive(raw map[string]any) map[string]any {
 					zonesCnt = len(dz)
 				}
 				out["microzone_coverage"] = map[string]any{
-					"window_side":          mzs["window_side"],
-					"room_side":            mzs["room_side"],
-					"discovered_zone_cnt":  zonesCnt,
-					"sandbox_isolated":     true,
+					"window_side":         mzs["window_side"],
+					"room_side":           mzs["room_side"],
+					"discovered_zone_cnt": zonesCnt,
+					"sandbox_isolated":    true,
 				}
 			}
 		}
@@ -7410,21 +7410,21 @@ func (d *Desktop) registerV07Routes(mux *http.ServeMux) {
 				return
 			}
 			longtermAllowedFields := map[string]bool{
-				"op":             true,
-				"action":         true,
-				"habit_id":       true,
-				"title":          true,
-				"habit_text":     true,
-				"revised_reason": true,
-				"retired_reason": true,
-				"gift_id":        true,
-				"stage":          true,
+				"op":              true,
+				"action":          true,
+				"habit_id":        true,
+				"title":           true,
+				"habit_text":      true,
+				"revised_reason":  true,
+				"retired_reason":  true,
+				"gift_id":         true,
+				"stage":           true,
 				"draft_seed_note": true,
-				"finished_note":  true,
-				"season_label":   true,
-				"title_cn":       true,
-				"item_refs":      true,
-				"operation_key":  true,
+				"finished_note":   true,
+				"season_label":    true,
+				"title_cn":        true,
+				"item_refs":       true,
+				"operation_key":   true,
 			}
 			for k := range rawReq {
 				if !longtermAllowedFields[k] {
@@ -9185,7 +9185,7 @@ func (d *Desktop) registerV07Routes(mux *http.ServeMux) {
 					upPayload["tea_label_cn"] = v04TruncateRunes(strings.TrimSpace(teaLabel), 40)
 				}
 
-						case "propose_stance", "revise_stance", "fix_stance_typo", "set_stance_sharing",
+			case "propose_stance", "revise_stance", "fix_stance_typo", "set_stance_sharing",
 				"pick_up_item", "put_in_container", "pick_and_put_in_container", "take_from_container",
 				"place_on_surface", "subject_move_container", "set_subject_location",
 				"set_primary_activity", "prepare_table_dish", "set_item_impression_note":
@@ -12166,7 +12166,7 @@ func (d *Desktop) registerV07Routes(mux *http.ServeMux) {
 					upPayload["preferred_option"] = v04TruncateRunes(strings.TrimSpace(prefOpt), 80)
 				}
 
-						case "prepare_surprise", "offer_surprise", "draft_two_phrasings", "set_day_direction":
+			case "prepare_surprise", "offer_surprise", "draft_two_phrasings", "set_day_direction":
 				writePartnerV07JSON(w, http.StatusForbidden, map[string]any{
 					"ok":     false,
 					"reason": "SUBJECT_ELASTIC_PLAY_FORBIDDEN",
@@ -13308,6 +13308,10 @@ func (d *Desktop) registerV07Routes(mux *http.ServeMux) {
 			return
 
 		case "create":
+			if d.cfg.isNative() {
+				writePartnerV07JSON(w, 200, map[string]any{"ok": false, "reason": "原生实验模式暂不支持 tar 备份（WSL 存档路径不可用）"})
+				return
+			}
 			fname := fmt.Sprintf("nyairo-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
 			winOut := filepath.Join(backupDir, fname)
 			wslOut := winPathToWSL(winOut)
@@ -13350,6 +13354,10 @@ func (d *Desktop) registerV07Routes(mux *http.ServeMux) {
 			return
 
 		case "restore":
+			if d.cfg.isNative() {
+				writePartnerV07JSON(w, 200, map[string]any{"ok": false, "reason": "原生实验模式暂不支持 tar 恢复（WSL 存档路径不可用）"})
+				return
+			}
 			name := filepath.Base(strings.TrimSpace(req.Name))
 			if name == "" || !strings.HasSuffix(name, ".tar.gz") || strings.Contains(name, "..") {
 				writePartnerV07JSON(w, 200, map[string]any{"ok": false, "reason": "请选择有效的 .tar.gz 备份包"})
@@ -13613,9 +13621,13 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 		if d.sup != nil {
 			d.sup.Stop()
 		}
-		hermes := d.cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
-		killScript := "pkill -TERM -f " + shellQuote(hermes) + " 2>/dev/null; sleep 0.3; pkill -KILL -f " + shellQuote(hermes) + " 2>/dev/null || true"
-		_, _ = runBash(d.cfg.Distro, killScript, 8*time.Second)
+		if d.cfg.isNative() {
+			reapNativeGatewayRecord(appDataDir())
+		} else {
+			hermes := d.cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
+			killScript := "pkill -TERM -f " + shellQuote(hermes) + " 2>/dev/null; sleep 0.3; pkill -KILL -f " + shellQuote(hermes) + " 2>/dev/null || true"
+			_, _ = runBash(d.cfg.Distro, killScript, 8*time.Second)
+		}
 		stopV05Runtime(d.cfg, nil)
 
 		// 3. 清理桌面端运行时缓存（绝不删除 WSL 内的 /root/.nyairo-rc1 与 /root/.nyairo-day 个人记忆档案）
@@ -13651,6 +13663,9 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
 	// ── 7. 便携搬家行李箱下载与导入恢复 (/api/v07/suitcase) ──
 	mux.HandleFunc("/api/v07/suitcase", d.handleV07Suitcase)
+
+	// ── 8. 原生后台离线迁移（人设/会话/长期记忆/一个世界状态） ──
+	mux.HandleFunc("/api/v07/native-migrate", d.serveNativeMigrate)
 }
 
 func winPathToWSL(winPath string) string {

@@ -29,14 +29,16 @@ import (
 // Paths 是所有数据位的根。全部经 /mnt 映射到 WSL。
 type Paths struct {
 	Distro  string `json:"distro"`
-	Root    string `json:"root"`    // /root/nyairo-rc1
-	Profile string `json:"profile"` // /root/.nyairo-rc1
+	Runtime string `json:"runtime,omitempty"` // 原生模式下必须保留，否则查询会回落到 wsl.exe
+	Root    string `json:"root"`              // /root/nyairo-rc1
+	Profile string `json:"profile"`           // /root/.nyairo-rc1
 	Port    int    `json:"port"`
 }
 
 // asConfig 让 Paths 也能走 pyExec（两者字段本来就一样）。
+// Runtime 必须一起带过去：pyExec 的常驻 worker 与一次性回退都靠它判断原生/ WSL。
 func (p Paths) asConfig() Config {
-	return Config{Distro: p.Distro, Root: p.Root, Profile: p.Profile, Port: p.Port}
+	return Config{Distro: p.Distro, Runtime: p.Runtime, Root: p.Root, Profile: p.Profile, Port: p.Port}
 }
 
 func (p Paths) unc(wslPath string) string {

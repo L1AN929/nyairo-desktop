@@ -38,6 +38,10 @@ type Config struct {
 	// 行为开关：这两个以前是写死的，用户没法选
 	CloseToTray      bool `json:"close_to_tray"`      // 关窗口 → 留在托盘（否则退出）
 	AutoStartGateway bool `json:"auto_start_gateway"` // 启动时自动拉起网关
+
+	// 实验性 Windows 原生后台。空串/"wsl" 保持原有 WSL 行为；
+	// "native" 时 Root / Profile / DayRoot 都是 Windows 本机绝对路径。
+	Runtime string `json:"runtime,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -104,6 +108,22 @@ func loadConfig() Config {
 				needWrite = true
 			}
 		}
+	}
+
+	// 实验性原生 Windows 后台：只要显式选择，就不再走任何 WSL 探测/路径迁移。
+	// 注意 CLI 入口是“仅本次实验”，绝不把临时后端根/档案写回用户的 config.json。
+	if nativeRequested(cfg) {
+		cliOnly := nativeCLIProvided()
+		cfg = envOverride(cfg)
+		cfg = applyNativeDefaults(cfg)
+		if needWrite && !cliOnly {
+			_ = os.MkdirAll(filepath.Dir(path), 0o700)
+			if out, e := json.MarshalIndent(cfg, "", "  "); e == nil {
+				_ = os.WriteFile(path, out, 0o600)
+			}
+		}
+		log.Printf("runtime: native backend root=%s profile=%s (cli=%v)", cfg.Root, cfg.Profile, cliOnly)
+		return cfg
 	}
 
 	// 首次运行或旧版遗留未落盘的 /root 默认值：自动适配非 root 普通用户的 WSL $HOME
@@ -192,11 +212,17 @@ func envOverride(cfg Config) Config {
 	if v := strings.TrimSpace(os.Getenv("NYAIRO_PROFILE")); v != "" {
 		cfg.Profile = v
 	}
+	if v := strings.TrimSpace(os.Getenv("NYAIRO_DAY_ROOT")); v != "" {
+		cfg.DayRoot = v
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("NYAIRO_RUNTIME")), nativeRuntimeName) {
+		cfg.Runtime = nativeRuntimeName
+	}
 	return cfg
 }
 
 func (c Config) Paths() Paths {
-	return Paths{Distro: c.Distro, Root: c.Root, Profile: c.Profile, Port: c.Port}
+	return Paths{Distro: c.Distro, Runtime: c.Runtime, Root: c.Root, Profile: c.Profile, Port: c.Port}
 }
 
 // ── 模型配置（读/写 config.yaml 的 model 段）─────────────────────
@@ -226,6 +252,10 @@ func runPyOnce(cfg Config, script string, timeouts ...time.Duration) (string, er
 	timeout := 15 * time.Second
 	if len(timeouts) > 0 && timeouts[0] > 0 {
 		timeout = timeouts[0]
+	}
+	// 原生后台：直接用后端自带的 Windows 解释器，工作目录与环境锁定在后端根。
+	if cfg.isNative() {
+		return runNativePython(cfg, []string{"-B", "-c", script}, timeout, nil)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

@@ -283,13 +283,18 @@ func handleUninstall() {
 	removeShortcutsAndUninstallRegistry()
 
 	// 2. 停网关
-	hermes := cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
-	script := "pkill -TERM -f " + shellQuote(hermes) + " 2>/dev/null; " +
-		"for i in $(seq 1 24); do pgrep -f " + shellQuote(hermes) +
-		" >/dev/null 2>&1 || break; sleep 0.25; done; " +
-		"pkill -KILL -f " + shellQuote(hermes) + " 2>/dev/null; sleep 0.3; " +
-		"echo -n 'left='; pgrep -f " + shellQuote(hermes) + " 2>/dev/null | wc -l"
-	_, _ = runBash(cfg.Distro, script, 20*time.Second)
+	if cfg.isNative() {
+		// 只回收自己上次记录的 PID（并核对进程映像），不扫描、不误杀别的进程。
+		reapNativeGatewayRecord(appDataDir())
+	} else {
+		hermes := cfg.Root + "/vendor/hermes/.venv/bin/hermes gateway run"
+		script := "pkill -TERM -f " + shellQuote(hermes) + " 2>/dev/null; " +
+			"for i in $(seq 1 24); do pgrep -f " + shellQuote(hermes) +
+			" >/dev/null 2>&1 || break; sleep 0.25; done; " +
+			"pkill -KILL -f " + shellQuote(hermes) + " 2>/dev/null; sleep 0.3; " +
+			"echo -n 'left='; pgrep -f " + shellQuote(hermes) + " 2>/dev/null | wc -l"
+		_, _ = runBash(cfg.Distro, script, 20*time.Second)
+	}
 	stopV05Runtime(cfg, nil)
 
 	// 3. 清桌面端运行时文件（窗口几何、WebView2 缓存），保留 WSL 个人档案

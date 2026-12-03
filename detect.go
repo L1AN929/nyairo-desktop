@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,11 @@ import (
 //   3. 探测本身失败（超时/报错）不等于没装 —— 让主管去起，它会重试并报错
 
 func installed(cfg Config) bool {
+	// 原生后台没有 WSL 可探测，按“解释器 + 网关入口 + 档案”三项落地判断。
+	if cfg.isNative() {
+		return nativeInstalled(cfg)
+	}
+
 	// 1. profile 必须有 config.json（这个经 UNC 能读，且是强证据）
 	if _, err := os.Stat(filepath.Join(cfg.uncProfile(), "chiyo", "config.json")); err != nil {
 		return false
@@ -49,5 +55,25 @@ func installed(cfg Config) bool {
 
 	// 两次都探不通：profile 在，就当装了，让主管去试并自己报错
 	log.Printf("installed: WSL 探测失败，但 profile 存在，按已安装处理")
+	return true
+}
+
+// nativeInstalled 是原生模式下的就绪判断：解释器、网关入口、档案配置都在才算装好。
+// 任一缺失都明确返回 false，交给引导/日志报出缺哪一项。
+func nativeInstalled(cfg Config) bool {
+	if _, err := cfg.nativePythonExe(); err != nil {
+		log.Printf("installed(native): %v", err)
+		return false
+	}
+	if _, err := cfg.nativeGatewayEntry(); err != nil {
+		log.Printf("installed(native): %v", err)
+		return false
+	}
+	prof := filepath.Clean(strings.TrimSpace(cfg.Profile))
+	cfgPath := filepath.Join(prof, "chiyo", "config.json")
+	if _, err := os.Stat(cfgPath); err != nil {
+		log.Printf("installed(native): 档案配置不存在：%s", cfgPath)
+		return false
+	}
 	return true
 }

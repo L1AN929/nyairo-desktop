@@ -476,11 +476,94 @@ func copyFileIfChanged(src, dst string, mode os.FileMode) error {
 	return os.Rename(tmp, dst)
 }
 
+// runV05Python 执行 day/编辑器辅助脚本。
+// WSL 模式保持原来的 bash 命令；原生模式直接用后端解释器 + argv，不经任何 shell。
+func runV05Python(cfg Config, script string, args []string, timeout time.Duration, noProxy bool) (string, error) {
+	if cfg.isNative() {
+		extra := map[string]string{}
+		if noProxy {
+			extra["NO_PROXY"] = "127.0.0.1,localhost,::1"
+			extra["no_proxy"] = "127.0.0.1,localhost,::1"
+		}
+		full := append([]string{script}, args...)
+		return runNativePython(cfg, full, timeout, extra)
+	}
+	var b strings.Builder
+	if noProxy {
+		b.WriteString("NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 ")
+	}
+	b.WriteString("PYTHONPATH=" + shellQuote(cfg.Root) + " " +
+		shellQuote(cfg.Root+"/vendor/hermes/.venv/bin/python") + " " + shellQuote(script))
+	for _, a := range args {
+		b.WriteString(" " + shellQuote(a))
+	}
+	return runBash(cfg.Distro, b.String(), timeout)
+}
+
+// runV05PythonBounded 是原生 Day 启动用的有界调用：超时/中止时连子进程树一起
+// 收掉。WSL 分支保持原样（bash 命令本身由 runBash 的 timeout 约束）。
+func runV05PythonBounded(cfg Config, script string, args []string, timeout time.Duration,
+	noProxy bool, abort func() bool) (string, error) {
+	if cfg.isNative() {
+		extra := map[string]string{}
+		if noProxy {
+			extra["NO_PROXY"] = "127.0.0.1,localhost,::1"
+			extra["no_proxy"] = "127.0.0.1,localhost,::1"
+		}
+		return runNativePythonBounded(cfg, append([]string{script}, args...), timeout, extra, abort)
+	}
+	return runV05Python(cfg, script, args, timeout, noProxy)
+}
+
+// 原生 Day 启动预算与核心自己的内部调用对齐，而不是比它更短：
+//
+//	· 首次 prepare 会同步起 Supply（core 的 CHILD_READY_TIMEOUT = 60s），
+//	  再准备 World/Body，最后 start 还要等 serve 的 READY_TIMEOUT_SECONDS = 90s；
+//	· 已有实例只走同一条 90s seek-ready，不动世界/身体数据。
+//
+// 两者都是有界上限：正常机器在 start 返回时立即继续，关窗时 abort 每 200ms 生效。
+const (
+	nativeDayFirstStartTimeout = 5 * time.Minute
+	nativeDayRestartTimeout    = 2 * time.Minute
+)
+
+func nativeDayStartTimeout(firstStart bool) time.Duration {
+	if firstStart {
+		return nativeDayFirstStartTimeout
+	}
+	return nativeDayRestartTimeout
+}
+
+// v05SkipLegacyInit 报告是否跳过独立的 init 子命令。原生 Windows 上核心的
+// `init` 仍只认 POSIX（会直接返回 PLATFORM_UNSUPPORTED）；而 `start` 自身的
+// _ensure_instance 会在根不存在时幂等地准备同一实例，所以创建交给 start。
+func v05SkipLegacyInit(cfg Config) bool { return cfg.isNative() }
+
+// v05DayStartArgs 组装 start 的 argv。原生模式首次启动（instMissing）时，
+// 把被跳过的 init 原本负责的创建选项一并交给 start。
+func v05DayStartArgs(cfg Config, instMissing bool) []string {
+	args := []string{
+		"start", "--root", cfg.DayRoot, "--port", itoa(cfg.DayPort),
+		"--room-living", "--world-actions", "--ambient-events", "--json",
+	}
+	if instMissing && cfg.isNative() {
+		args = append(args, "--world-package", "nagiura", "--lived-needs")
+	}
+	return args
+}
+
 // ensureV05Runtime 在启动 hermes gateway 之前，确保：
 //  1. <profile>/plugins/chiyo 已同步为 v0.5.1 插件（首次保留 .bak-rc1 备份）
 //  2. <day_root> 已初始化并拉起 nyairo_day（世界与身体 + Supply + 伴侣本地端）
 //  3. <profile>/chiyo/config.json 已写入真实的 world_body_socket / life_supply_socket / phone 桥接
 func ensureV05Runtime(cfg Config, logf func(string, ...any)) {
+	ensureV05RuntimeCtx(cfg, logf, nil)
+}
+
+// ensureV05RuntimeCtx 在 ensureV05Runtime 基础上接受一个 abort 判定。主管在退出
+// 途中调用时，原生的 Day start 会在拿到生命周期锁后重新检查：关窗发生在启动
+// 之前就不起，发生在启动途中就让 stop 等这次 start 落定。
+func ensureV05RuntimeCtx(cfg Config, logf func(string, ...any), abort func() bool) {
 	if !v05Available(cfg) {
 		return
 	}
@@ -511,14 +594,20 @@ func ensureV05Runtime(cfg Config, logf func(string, ...any)) {
 	}
 
 	// 2) 确保 day 实例已初始化并运行
-	pyBin := cfg.Root + "/vendor/hermes/.venv/bin/python"
 	dayScript := cfg.Root + "/scripts/nyairo_day.py"
 	instUNC := p.unc(cfg.DayRoot + "/instance.json")
 
+	instMissing := false
 	if _, err := os.Stat(instUNC); os.IsNotExist(err) {
-		initCmd := fmt.Sprintf("PYTHONPATH=%s %s %s init --root %s --world-package nagiura --lived-needs --json",
-			shellQuote(cfg.Root), shellQuote(pyBin), shellQuote(dayScript), shellQuote(cfg.DayRoot))
-		if out, err := runBash(cfg.Distro, initCmd, 45*time.Second); err != nil {
+		instMissing = true
+	}
+	if instMissing && v05SkipLegacyInit(cfg) {
+		if logf != nil {
+			logf("v05 day native: skip init, start prepares %s", cfg.DayRoot)
+		}
+	} else if instMissing {
+		initArgs := []string{"init", "--root", cfg.DayRoot, "--world-package", "nagiura", "--lived-needs", "--json"}
+		if out, err := runV05Python(cfg, dayScript, initArgs, 45*time.Second, false); err != nil {
 			if logf != nil {
 				logf("v05 day init failed: %s (%s)", shortErr(err), truncate(strings.ReplaceAll(out, "\x00", ""), 200))
 			}
@@ -553,19 +642,24 @@ func ensureV05Runtime(cfg Config, logf func(string, ...any)) {
 	}
 
 	if needStart {
-		startCmd := fmt.Sprintf("NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PYTHONPATH=%s %s %s start --root %s --port %d --room-living --world-actions --ambient-events --json",
-			shellQuote(cfg.Root), shellQuote(pyBin), shellQuote(dayScript), shellQuote(cfg.DayRoot), cfg.DayPort)
-		out, err := runBash(cfg.Distro, startCmd, 45*time.Second)
-		if err != nil {
-			if logf != nil {
-				logf("v05 day start warning: %s (%s)", shortErr(err), truncate(strings.ReplaceAll(out, "\x00", ""), 240))
-			}
+		startArgs := v05DayStartArgs(cfg, instMissing)
+		if cfg.isNative() {
+			// 原生 Day 会 detach 出 serve 子进程；start 与退出时的 stop 共用一把锁，
+			// 保证关窗不会抢在 ready 身份落盘前被 STOP_REFUSED 拒掉。
+			ensureNativeDayStart(cfg, logf, abort, dayScript, startArgs, instMissing)
 		} else {
-			for i := 0; i < 14 && !portOpen(cfg.DayPort); i++ {
-				time.Sleep(250 * time.Millisecond)
-			}
-			if logf != nil {
-				logf("v05 day started on 127.0.0.1:%d", cfg.DayPort)
+			out, err := runV05Python(cfg, dayScript, startArgs, 45*time.Second, true)
+			if err != nil {
+				if logf != nil {
+					logf("v05 day start warning: %s (%s)", shortErr(err), truncate(strings.ReplaceAll(out, "\x00", ""), 240))
+				}
+			} else {
+				for i := 0; i < 14 && !portOpen(cfg.DayPort); i++ {
+					time.Sleep(250 * time.Millisecond)
+				}
+				if logf != nil {
+					logf("v05 day started on 127.0.0.1:%d", cfg.DayPort)
+				}
 			}
 		}
 	}
@@ -655,9 +749,8 @@ func ensureV05Runtime(cfg Config, logf func(string, ...any)) {
 		if bytes.Contains(cfgYAML, []byte("platform_toolsets")) || bytes.Contains(cfgYAML, []byte("disabled_toolsets")) {
 			fixScript := cfg.Root + "/scripts/fix_platform_world_move.py"
 			if _, stErr := os.Stat(p.unc(fixScript)); stErr == nil {
-				fixCmd := fmt.Sprintf("PYTHONPATH=%s %s %s --root %s --profile %s --apply --json",
-					shellQuote(cfg.Root), shellQuote(pyBin), shellQuote(fixScript), shellQuote(cfg.Root), shellQuote(cfg.Profile))
-				if _, fixErr := runBash(cfg.Distro, fixCmd, 15*time.Second); fixErr != nil && logf != nil {
+				fixArgs := []string{"--root", cfg.Root, "--profile", cfg.Profile, "--apply", "--json"}
+				if _, fixErr := runV05Python(cfg, fixScript, fixArgs, 15*time.Second, false); fixErr != nil && logf != nil {
 					logf("v05 fix_platform_world_move warning: %s", shortErr(fixErr))
 				}
 			}
@@ -691,8 +784,97 @@ func ensureV05Runtime(cfg Config, logf func(string, ...any)) {
 	}
 }
 
+// ensureNativeDayStart 在原生模式下启动 Day。整段持 nativeDayMu，使并发的退出
+// stop 只能等这次 start 落定后再按核心的 record+ready 身份停止，而不会在
+// “端口刚监听、ready 还没写盘”的窗口里被拒绝。
+func ensureNativeDayStart(cfg Config, logf func(string, ...any), abort func() bool,
+	dayScript string, startArgs []string, firstStart bool) {
+	nativeDayMu.Lock()
+	defer nativeDayMu.Unlock()
+
+	if abort != nil && abort() {
+		if logf != nil {
+			logf("v05 day start skipped: shutdown in progress")
+		}
+		return
+	}
+
+	// 核心 start 在发现已有同一代服务时只返回 already running，不会再写新身份。
+	// 先记下启动前的活身份，避免把外部入口已有的同根 Day 误认成己方。
+	pre, preOK := nativeDayLiveIdentity(cfg)
+
+	// 首次 prepare 与后续 seek-ready 用同一个有界上限，但首次要覆盖核心自己的
+	// Supply CHILD_READY_TIMEOUT(60s) + serve READY_TIMEOUT_SECONDS(90s) 和
+	// World/Body 准备；旧版固定 45s 在慢盘/TCG 上会抢先把 start 杀掉。
+	timeout := nativeDayStartTimeout(firstStart)
+	if logf != nil {
+		phase := "existing"
+		if firstStart {
+			phase = "first prepare"
+		}
+		logf("v05 day native: %s start (bounded wait %s)", phase, timeout)
+	}
+	out, err := runV05PythonBounded(cfg, dayScript, startArgs, timeout, true, abort)
+	if err != nil {
+		if logf != nil {
+			logf("v05 day start warning: %s (%s)", shortErr(err), truncate(strings.ReplaceAll(out, "\x00", ""), 240))
+		}
+		// 有界调用在超时/关窗时会终结这次 start 的整棵进程树（含已 detach 的
+		// Supply/serve），所以正常不会留孤儿。若仍有 serve 在 taskkill 之后存活，
+		// 按同一代身份认领，退出时仍可停止；启动前外部入口拥有的同根服务不动。
+		switch shortErr(err) {
+		case "ABORTED":
+			if logf != nil {
+				logf("v05 day start aborted by shutdown; start process tree terminated")
+			}
+		case "TIMEOUT":
+			if logf != nil {
+				logf("v05 day start exceeded %s; start process tree terminated", timeout)
+			}
+		}
+		if cur, ok := nativeDayLiveIdentity(cfg); ok && !(preOK && nativeSameDayGeneration(pre, cur)) {
+			markNativeDayOwned(cfg)
+			if logf != nil {
+				logf("v05 day start did not return cleanly; adopted live serve record")
+			}
+		} else if nativeDayRecordAlive(cfg) && !preOK {
+			markNativeDayOwned(cfg)
+			if logf != nil {
+				logf("v05 day start did not return cleanly; adopted live serve record")
+			}
+		}
+		return
+	}
+
+	if !waitNativeDayReady(cfg.DayRoot, 5*time.Second) && logf != nil {
+		logf("v05 day start returned but ready identity not confirmed yet")
+	}
+	if cur, ok := nativeDayLiveIdentity(cfg); preOK && ok && nativeSameDayGeneration(pre, cur) {
+		// 启动前后是同一代活服务：它是外部入口的，本进程不认领，退出时也不动它。
+		if logf != nil {
+			logf("v05 day already running under another entry; leaving it untouched")
+		}
+		return
+	}
+
+	// 本进程确实发起了这次 start：从此刻起由本进程负责退出时停止它。
+	markNativeDayOwned(cfg)
+	for i := 0; i < 14 && !portOpen(cfg.DayPort); i++ {
+		time.Sleep(250 * time.Millisecond)
+	}
+	if logf != nil {
+		logf("v05 day started on 127.0.0.1:%d", cfg.DayPort)
+	}
+}
+
 // stopV05Runtime 干净停止 nyairo_day 与世界编辑器进程，退出不留孤儿。
 func stopV05Runtime(cfg Config, logf func(string, ...any)) {
+	if cfg.isNative() {
+		nativeDayMu.Lock()
+		defer nativeDayMu.Unlock()
+		stopNativeDayLocked(cfg, logf)
+		return
+	}
 	if cfg.Distro == "" {
 		return
 	}
@@ -708,6 +890,35 @@ func stopV05Runtime(cfg Config, logf func(string, ...any)) {
 		shellQuote(cfg.Root), shellQuote(pyBin), shellQuote(dayScript), shellQuote(cfg.DayRoot), shellQuote(edPattern))
 	if _, err := runBash(cfg.Distro, stopCmd, 20*time.Second); err != nil && logf != nil {
 		logf("v05 stop warning: %s", shortErr(err))
+	}
+	if cfg.DayPort > 0 {
+		for i := 0; i < 12 && portOpen(cfg.DayPort); i++ {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+}
+
+// stopNativeDayLocked 调用方必须持有 nativeDayMu。只停止本进程发起过 start 的
+// Day；启动前就由外部拥有的同根服务保持原样（不按端口/名字猜测、不误杀）。
+func stopNativeDayLocked(cfg Config, logf func(string, ...any)) {
+	if !nativeDayOwnedFor(cfg) {
+		if logf != nil {
+			logf("v05 stop: day not started by this entry; leaving it untouched")
+		}
+		return
+	}
+	dayScript := cfg.Root + "/scripts/nyairo_day.py"
+	if _, err := os.Stat(dayScript); err == nil {
+		// 用核心既有的 record(pid, stop_nonce) + ready(pid, nonce) 身份：
+		// 等这一代 ready 落盘后再请求停止，避免“刚监听就关”被 STOP_REFUSED。
+		waitNativeDayReady(cfg.DayRoot, 5*time.Second)
+		if _, err := runNativePython(cfg, []string{dayScript, "stop", "--root", cfg.DayRoot}, 20*time.Second, nil); err != nil {
+			if logf != nil {
+				logf("v05 stop warning: %s", shortErr(err))
+			}
+		} else {
+			clearNativeDayOwned()
+		}
 	}
 	if cfg.DayPort > 0 {
 		for i := 0; i < 12 && portOpen(cfg.DayPort); i++ {
@@ -973,7 +1184,11 @@ def _port_listening(p: int) -> bool:
 
 if restart or _port_listening(port_num):
     killed_pids = []
-    for proc_dir in Path("/proc").iterdir():
+    try:
+        _proc_entries = list(Path("/proc").iterdir())
+    except OSError:
+        _proc_entries = []
+    for proc_dir in _proc_entries:
         if not proc_dir.name.isdigit():
             continue
         pid = int(proc_dir.name)
@@ -1061,7 +1276,7 @@ if day_root:
 active_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", active_slug).strip("_") or "default"
 actual_data_dir = data_dir / active_slug
 
-py_bin = root + "/vendor/hermes/.venv/bin/python"
+py_bin = str(_IN.get("python") or (root + "/vendor/hermes/.venv/bin/python"))
 ed_script = root + "/components/world-editor/server.py"
 actual_data_dir.mkdir(parents=True, exist_ok=True)
 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1348,6 +1563,12 @@ func (d *Desktop) ensureWorldEditorRunningOpts(forceRestart bool) (string, int, 
 		}
 		dataDir := editorHome + "/.nyairo-world-editor"
 		logFile := editorHome + "/.nyairo-world-editor.log"
+		editorPython := d.cfg.Root + "/vendor/hermes/.venv/bin/python"
+		if d.cfg.isNative() {
+			if p, err := d.cfg.nativePythonExe(); err == nil {
+				editorPython = p
+			}
+		}
 		launchPy := pyScriptWithInput(v05EditorLaunchScript, map[string]any{
 			"root":     d.cfg.Root,
 			"prof":     d.cfg.Profile,
@@ -1356,6 +1577,7 @@ func (d *Desktop) ensureWorldEditorRunningOpts(forceRestart bool) (string, int, 
 			"log_file": logFile,
 			"port":     port,
 			"restart":  forceRestart,
+			"python":   editorPython,
 		})
 		if _, err := pyExec(d.cfg, launchPy, 10*time.Second); err != nil {
 			return editorURL, port, fmt.Errorf("启动世界编辑器失败：%s", shortErr(err))

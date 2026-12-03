@@ -84,9 +84,21 @@ type sidecarResp struct {
 
 // startLocked 启动常驻进程。调用方已持锁。
 func (w *pyWorker) startLocked() error {
-	py := w.cfg.Root + "/vendor/hermes/.venv/bin/python"
-	cmd := exec.Command("wsl.exe", "-d", w.cfg.Distro, "--",
-		py, "-B", "-u", "-c", sidecarBootstrap)
+	var cmd *exec.Cmd
+	if w.cfg.isNative() {
+		// 原生后台：用后端自带解释器，工作目录/环境锁定在用户选定的后端根。
+		py, err := w.cfg.nativePythonExe()
+		if err != nil {
+			return err
+		}
+		cmd = exec.Command(py, "-B", "-u", "-c", sidecarBootstrap)
+		cmd.Dir = nativeRootDir(w.cfg.Root)
+		cmd.Env = nativeEnv(w.cfg, nil)
+	} else {
+		py := w.cfg.Root + "/vendor/hermes/.venv/bin/python"
+		cmd = exec.Command("wsl.exe", "-d", w.cfg.Distro, "--",
+			py, "-B", "-u", "-c", sidecarBootstrap)
+	}
 	hideWindow(cmd)
 
 	in, err := cmd.StdinPipe()
@@ -146,7 +158,7 @@ func (w *pyWorker) Exec(cfg Config, src string, timeout time.Duration) (string, 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.isUp && (w.cfg.Root != cfg.Root || w.cfg.Distro != cfg.Distro) {
+	if w.isUp && (w.cfg.Root != cfg.Root || w.cfg.Distro != cfg.Distro || w.cfg.Runtime != cfg.Runtime) {
 		w.stopLocked()
 	}
 	w.cfg = cfg
