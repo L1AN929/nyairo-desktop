@@ -8,7 +8,7 @@
 ;   · 卸载入口默认拉起 nyairo.exe --uninstall-ui 无边框可视化安全卸载向导
 
 #define AppName "nyairo"
-#define AppVersion "0.9.2"
+#define AppVersion "1.0.0"
 #define AppPublisher "nyairo"
 #define AppURL "https://nyairo.com"
 #define AppExe "nyairo.exe"
@@ -34,6 +34,8 @@ OutputBaseFilename=nyairo-{#AppVersion}-setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName} · 凪浦日常陪伴桌面端
+; 重建卸载记录，移除旧版本中递归删除整个 {app} 的危险记录。
+UninstallLogMode=overwrite
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -79,11 +81,8 @@ Filename: "{app}\{#AppExe}"; Description: "立即启动 {#AppName} 并进入凪�
 
 [UninstallRun]
 ; 卸载时先让程序自己收尾（停掉 WSL 里的网关并清理自启项）
-Filename: "{app}\{#AppExe}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopGateway"
-
-[UninstallDelete]
-; 只删程序目录；个人数据在 WSL 里，绝不触碰
-Type: filesandordirs; Name: "{app}"
+Filename: "{app}\{#AppExe}"; Parameters: "--uninstall-inno"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopGateway"
+; Inno 只移除其跟踪的文件和空目录，保留用户放入安装目录的其它文件。
 
 [Code]
 var

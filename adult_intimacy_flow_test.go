@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,11 +12,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestAdultIntimacyDeployerLocalIsolationGAP07(t *testing.T) {
@@ -648,9 +654,277 @@ func TestDiagnoseScrubsAdultIntimacyAndPrivateMemoriesGAP03(t *testing.T) {
 			t.Fatalf("GAP-03 diagnostic log leak of %q in zip contents:\n%s", forbidden, allZipText)
 		}
 	}
-	for _, preserved := range []string{"INFO startup ok", "INFO heartbeat healthy", "gateway tick ok", "[REDACTED_SENSITIVE_INTIMACY_LOG]"} {
+	for _, preserved := range []string{`"has_desktop_log":true`, `"has_gateway_log":true`} {
 		if !strings.Contains(allZipText, preserved) {
 			t.Fatalf("expected %q preserved in diagnostic zip, got:\n%s", preserved, allZipText)
 		}
+	}
+}
+
+func TestDiagnosticArchiveContainsOnlyAllowlistedData(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("LOCALAPPDATA", appData)
+	profile := t.TempDir()
+	config := defaultConfig()
+	config.Profile = profile
+	d := NewDesktop(config, nil)
+	fixtures := map[string]string{
+		"SOUL.md":                    "PERSONA_FULL_SECRET_73a2",
+		".nyairo-desktop.json":       `{"name":"PRIVATE_NAME_72a1","pronoun":"TA"}`,
+		".nyairo-session.json":       `{"id":"SESSION_ID_PRIVATE_71a0","started_at":"2026-12-04T10:30:00Z"}`,
+		".nyairo-sessions-meta.json": `{"nyairo-desktop":"PRIVATE_TITLE_70a9"}`,
+		"config.yaml":                "provider: openai\nmodel: model-secret-text\nbase_url: https://user:pass@host\nextra_headers:\n  Authorization: bearer-secret-text\n  X-Custom: custom-secret-text\n",
+		"chiyo/config.json":          `{"owner":"OWNER_PRIVATE_69a8","headers":{"Authorization":"header-secret-text"},"gateway_bindings":{"qqbot":["PRIVATE_CHAT_ID_68a7"]}}`,
+		"chiyo/runtime-status.json":  `{"status":"ready","private":"STATUS_PRIVATE_67a6"}`,
+		"state.db":                   "PRIVATE_CHAT_CONTENT_66a5",
+	}
+	for name, value := range fixtures {
+		path := filepath.Join(profile, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zipPath, err := d.buildDiagnostics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	var combined strings.Builder
+	for _, entry := range archive.File {
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		combined.Write(data)
+	}
+	all := combined.String()
+	for _, secret := range []string{"PERSONA_FULL_SECRET", "PRIVATE_NAME", "SESSION_ID_PRIVATE", "PRIVATE_TITLE", "model-secret-text", "user:pass", "bearer-secret-text", "custom-secret-text", "OWNER_PRIVATE", "header-secret-text", "PRIVATE_CHAT_ID", "STATUS_PRIVATE", "PRIVATE_CHAT_CONTENT"} {
+		if strings.Contains(all, secret) {
+			t.Errorf("private fixture leaked into diagnostic archive: %s", secret)
+		}
+	}
+	for _, required := range []string{"\"has_custom_name\":true", "\"soul_customized\":true", "\"has_model_config\":true", "\"has_session_db\":true", "\"session_started_at\":\"2026-12-04T10:30:00Z\""} {
+		if !strings.Contains(all, required) {
+			t.Errorf("allowlisted diagnostic field missing: %s", required)
+		}
+	}
+}
+
+func TestDiagnosticExportWithRealSQLiteHistory(t *testing.T) {
+	python, pythonErr := exec.LookPath("python")
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	// The real export route launches Explorer after writing the archive. Keep
+	// this test from opening a window, without replacing the route itself.
+	t.Setenv("PATH", t.TempDir())
+	cfg := defaultConfig()
+	cfg.Profile = t.TempDir()
+	cfg.Root = t.TempDir()
+	cfg.DayRoot = ""
+	const canary = "DIAG_CANARY_"
+	const sessionID = canary + "session"
+	const firstMessage = canary + "first private conversation"
+	const lastMessage = canary + "last private conversation"
+	writeFixture := func(root, name, value string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, value := range map[string]string{
+		"SOUL.md":                    canary + "personality and private relationship",
+		".nyairo-desktop.json":       `{"name":"DIAG_CANARY_name","pronoun":"DIAG_CANARY_pronoun","soul_hash":"DIAG_CANARY_hash"}`,
+		".nyairo-session.json":       `{"id":"DIAG_CANARY_session","started_at":"2026-12-04T18:30:00+08:00"}`,
+		".nyairo-sessions-meta.json": `{"DIAG_CANARY_session":"DIAG_CANARY_manual_title"}`,
+		"config.yaml": "model:\n  model: DIAG_CANARY_model\n  base_url: https://DIAG_CANARY_user:DIAG_CANARY_password@example.invalid\n" +
+			"  extra_headers:\n    Authorization: Bearer DIAG_CANARY_bearer\n    authorization: DIAG_CANARY_lowercase\n" +
+			"    X-API-Key: DIAG_CANARY_api\n    x-api-key: DIAG_CANARY_lower_api\n    X-Custom-Auth: DIAG_CANARY_custom\n" +
+			"  nested:\n    values: [DIAG_CANARY_nested]\n",
+		".env": "API_SERVER_KEY=DIAG_CANARY_server\nOTHER_SECRET=DIAG_CANARY_env\n",
+		"chiyo/config.json": `{"owner":"DIAG_CANARY_owner","memory":true,"life":false,"cognition_shadow":true,"memory_tool_policy":"DIAG_CANARY_policy",` +
+			`"gateway_bindings":{"qqbot":["DIAG_CANARY_qq"],"telegram":["DIAG_CANARY_telegram"]},` +
+			`"headers":{"Proxy-Authorization":"DIAG_CANARY_proxy","X-Unusual-Auth":"DIAG_CANARY_unusual"},"nested":[{"values":["DIAG_CANARY_config"]}]}`,
+		"chiyo/runtime-status.json":                      `{"status":"ready","nested":{"values":[{"message":"DIAG_CANARY_status"}]}}`,
+		"chiyo/state/life/state/run/life_authority.json": `{"private":{"thoughts":["DIAG_CANARY_authority"]}}`,
+	} {
+		writeFixture(cfg.Profile, name, value)
+	}
+	for _, name := range []string{"desktop.log", "gateway.log", "panic.log"} {
+		writeFixture(appDataDir(), name, "healthy\nAuthorization: DIAG_CANARY_log_header\n{\"nested\":[\"DIAG_CANARY_log_body\"]}\n")
+	}
+	dbPath := filepath.Join(cfg.Profile, "state.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// These are the fields read by historyReadScript and listSessionsScript.
+	if _, err := db.Exec(`CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, active INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, message := range []string{firstMessage, lastMessage} {
+		role := []string{"user", "assistant"}[i]
+		if _, err := db.Exec(`INSERT INTO messages VALUES (?, ?, ?, ?, ?, 1)`, i+1, sessionID, role, message, 1796380200+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	header, err := os.ReadFile(dbPath)
+	if err != nil || !bytes.HasPrefix(header, []byte("SQLite format 3\x00")) {
+		t.Fatalf("fixture is not a SQLite database: %v", err)
+	}
+	t.Run("product_queries_read_seeded_history", func(t *testing.T) {
+		if pythonErr != nil {
+			t.Skip("native Python unavailable for the product's Python query scripts")
+		}
+		for _, query := range []struct {
+			script string
+			input  map[string]any
+			want   []string
+		}{
+			{historyReadScript, map[string]any{"prof": cfg.Profile, "sid": sessionID, "limit": 80}, []string{firstMessage, lastMessage, `"role": "user"`, `"role": "assistant"`}},
+			{listSessionsScript, map[string]any{"prof": cfg.Profile, "limit": 40}, []string{sessionID, `"messages": 2`, `"auto_title": "` + string([]rune(firstMessage)[:24]) + `"`, lastMessage}},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			output, err := exec.CommandContext(ctx, python, "-B", "-c", pyScriptWithInput(query.script, query.input)).CombinedOutput()
+			cancel()
+			if err != nil {
+				t.Fatalf("product history query failed: %v\n%s", err, output)
+			}
+			for _, want := range query.want {
+				if !strings.Contains(string(output), want) {
+					t.Fatalf("seeded data not read by product query, missing %q in %s", want, output)
+				}
+			}
+		}
+	})
+	if got := cfg.ReadIdentityView(); got.Name != canary+"name" || !strings.Contains(got.SOULContent, canary) || !got.SOULCustomized {
+		t.Fatalf("identity fixture does not reach normal identity reader: %+v", got)
+	}
+	if got, err := cfg.ReadChiyo(); err != nil || !got.Memory || got.Life || !got.CognitionShadow || len(got.Bindings) != 2 || got.Owner != canary+"owner" {
+		t.Fatalf("configuration fixture does not reach typed config reader: %+v, %v", got, err)
+	}
+	sup := NewSupervisor(cfg, appDataDir())
+	sup.svc.status = "failed"
+	sup.svc.lastErr = canary + "supervisor_error"
+	d := NewDesktop(cfg, sup)
+	if _, err := d.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.srv.Close() })
+	export := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://"+d.addr+"/api/diagnose", strings.NewReader(`{}`))
+		req.AddCookie(&http.Cookie{Name: "nyairo_session", Value: d.sessionToken})
+		req.Header.Set("X-Nyairo-CSRF", d.csrfToken)
+		rec := httptest.NewRecorder()
+		d.srv.Handler.ServeHTTP(rec, req)
+		var result struct {
+			OK   bool   `json:"ok"`
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != http.StatusOK || !result.OK || result.Size <= 0 {
+			t.Fatalf("diagnostic route failed: %d %s, %v", rec.Code, rec.Body.String(), err)
+		}
+		if filepath.Dir(result.Path) != appDataDir() {
+			t.Fatalf("archive escaped isolated app data directory: %s", result.Path)
+		}
+		return result.Path
+	}
+	before := time.Now().UTC()
+	archive, err := zip.OpenReader(export())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	members := map[string][]byte{}
+	for _, entry := range archive.File {
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, duplicate := members[entry.Name]; duplicate || strings.Contains(entry.Name+string(data), canary) {
+			t.Fatalf("duplicate archive entry or synthetic private data leak in %s", entry.Name)
+		}
+		members[entry.Name] = data
+	}
+	if len(members) != 3 || members["summary.json"] == nil || members["identity.json"] == nil || members["README.txt"] == nil {
+		t.Fatalf("unexpected archive member set: %v", members)
+	}
+	var summary, identity map[string]any
+	if err := json.Unmarshal(members["summary.json"], &summary); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(members["identity.json"], &identity); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := time.Parse(time.RFC3339Nano, fmt.Sprint(summary["generated_at"]))
+	if err != nil || generated.Before(before) || generated.After(time.Now().UTC()) {
+		t.Fatalf("invalid generated timestamp: %v, %v", summary["generated_at"], err)
+	}
+	delete(summary, "generated_at")
+	wantSummary := map[string]any{
+		"version": versionLabel, "go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH,
+		"has_model_config": true, "has_env": true, "has_session_db": true, "has_runtime_status": true,
+		"has_desktop_log": true, "has_gateway_log": true, "has_panic_log": true, "autostart": ReadAutostart().Enabled,
+		"session_started_at": "2026-12-04T10:30:00Z", "stopping": false, "service_count": float64(1),
+		"service_states": map[string]any{"failed": float64(1)}, "bound_platforms": float64(2),
+		"modules": map[string]any{"memory": true, "life": false, "cognition_shadow": true},
+	}
+	if !reflect.DeepEqual(summary, wantSummary) {
+		t.Fatalf("summary differs from exact typed allowlist:\ngot %#v\nwant %#v", summary, wantSummary)
+	}
+	if !reflect.DeepEqual(identity, map[string]any{"has_custom_name": true, "soul_customized": true}) {
+		t.Fatalf("identity differs from boolean allowlist: %#v", identity)
+	}
+}
+
+func TestDiagnosticExportReportsOutputDirectoryFailure(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	if err := os.WriteFile(appDataDir(), []byte("synthetic directory obstruction"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.Profile = t.TempDir()
+	cfg.DayRoot = ""
+	d := NewDesktop(cfg, nil)
+	if _, err := d.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.srv.Close()
+	req := httptest.NewRequest(http.MethodPost, "http://"+d.addr+"/api/diagnose", nil)
+	req.AddCookie(&http.Cookie{Name: "nyairo_session", Value: d.sessionToken})
+	req.Header.Set("X-Nyairo-CSRF", d.csrfToken)
+	rec := httptest.NewRecorder()
+	d.srv.Handler.ServeHTTP(rec, req)
+	var result map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || result["ok"] != false || result["reason"] == "" || len(result) != 2 {
+		t.Fatalf("output failure returned success metadata or lacked reason: %d %s", rec.Code, rec.Body.String())
 	}
 }

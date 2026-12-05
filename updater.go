@@ -17,18 +17,22 @@ package main
 //    "sha256":"…","notes":"…","mandatory":false}
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
-	"sync/atomic"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +53,7 @@ type UpdateStatus struct {
 	Notes     string `json:"notes"`
 	URL       string `json:"url"`
 	SHA256    string `json:"sha256"`
+	Size      int64  `json:"size"`
 	Checked   bool   `json:"checked"`
 	Error     string `json:"error"`
 	Source    string `json:"source"`
@@ -90,38 +95,28 @@ func splitVersion(v string) []int {
 	}
 	var out []int
 	for _, seg := range strings.Split(v, ".") {
-		n := 0
-		for _, c := range seg {
-			if c < '0' || c > '9' {
-				break
-			}
-			n = n*10 + int(c-'0')
+		if seg == "" || strings.Trim(seg, "0123456789") != "" {
+			return nil
+		}
+		n, err := strconv.Atoi(seg)
+		if err != nil {
+			return nil
 		}
 		out = append(out, n)
 	}
 	return out
 }
 
-// manifestURL 是检查更新的地址。返回空串表示"没配置更新源"。
-//
-// 顺序：环境变量 → exe 旁边的 latest.json → 用户数据目录的 latest.json
-//
-// 刻意不回落到一个不存在的公网地址：
-// 那样用户点"检查更新"会得到 DNS 错误，看起来像软件坏了。
-// 没配置就明确说"未配置更新源"，这是诚实的状态。
+const defaultUpdateManifestURL = "https://nyairo.com/downloads/latest.json"
+
+// 正式构建默认检查官网。开发清单只能通过环境变量明确指定，避免本地
+// latest.json 意外覆盖正式更新源。无发布公钥的开发构建默认不联网。
 func manifestURL() string {
 	if v := strings.TrimSpace(os.Getenv("NYAIRO_UPDATE_MANIFEST")); v != "" {
 		return v
 	}
-	cands := []string{}
-	if exe, err := os.Executable(); err == nil {
-		cands = append(cands, filepath.Join(filepath.Dir(exe), "latest.json"))
-	}
-	cands = append(cands, filepath.Join(appDataDir(), "latest.json"))
-	for _, c := range cands {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
+	if updatePublisherKeyHex != "" {
+		return defaultUpdateManifestURL
 	}
 	return ""
 }
@@ -137,35 +132,168 @@ func CheckUpdate(current string) UpdateStatus {
 		return st
 	}
 
-	raw, err := fetchManifest(st.Source)
+	raw, err := verifiedManifest(st.Source, updatePublisherKeyHex)
 	if err != nil {
 		st.Error = shortErr(err)
 		return st
 	}
-	var m UpdateManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		st.Error = "manifest 不是合法 JSON"
+	m, err := parseUpdateManifest(raw)
+	if err != nil {
+		st.Error = err.Error()
 		return st
+	}
+	if isWebUpdateSource(st.Source) {
+		source, _ := url.Parse(st.Source)
+		asset, err := url.Parse(m.URL)
+		if err != nil || !isAllowedRemoteUpdateURL(m.URL) || (source.Scheme == "https" && asset.Scheme != "https") {
+			st.Error = "远程清单需要安全的安装包地址"
+			return st
+		}
 	}
 	st.Checked = true
 	st.Latest = m.Version
 	st.Notes = m.Notes
 	st.URL = m.URL
 	st.SHA256 = m.SHA256
+	st.Size = m.Size
 	st.Mandatory = m.Mandatory
 	st.Available = versionCompare(m.Version, current) > 0
 	return st
 }
 
+// 接受官网的 windows 清单，并保留旧开发清单的扁平格式。
+// windows 字段存在时必须完整有效，不能退回同一文档里的扁平字段。
+func parseUpdateManifest(raw []byte) (UpdateManifest, error) {
+	var feed struct {
+		UpdateManifest
+		Windows json.RawMessage `json:"windows"`
+	}
+	if err := json.Unmarshal(raw, &feed); err != nil {
+		return UpdateManifest{}, fmt.Errorf("manifest 不是合法 JSON")
+	}
+	m := feed.UpdateManifest
+	if len(splitVersion(m.Version)) == 0 {
+		return UpdateManifest{}, fmt.Errorf("manifest 缺少有效的版本号")
+	}
+	if feed.Windows != nil {
+		var windows struct {
+			Version string `json:"version"`
+			URL     string `json:"url"`
+			SHA256  string `json:"sha256"`
+			Size    int64  `json:"size_bytes"`
+		}
+		if err := json.Unmarshal(feed.Windows, &windows); err != nil ||
+			len(splitVersion(windows.Version)) == 0 ||
+			strings.TrimLeft(windows.Version, "vV") != strings.TrimLeft(m.Version, "vV") || windows.Size <= 0 {
+			return UpdateManifest{}, fmt.Errorf("manifest 的 Windows 版本或安装包大小无效")
+		}
+		m.URL, m.SHA256, m.Size = windows.URL, windows.SHA256, windows.Size
+	}
+	m.URL = strings.TrimSpace(m.URL)
+	m.SHA256 = strings.TrimSpace(m.SHA256)
+	if m.URL == "" || !isValidSHA256Hex(m.SHA256) || m.Size < 0 {
+		return UpdateManifest{}, fmt.Errorf("manifest 缺少下载地址、有效的 SHA256 校验值或安装包大小")
+	}
+	return m, nil
+}
+
+// Set by the publisher at build time. An unconfigured build cannot authorize updates.
+var updatePublisherKeyHex string
+
+func verifiedManifest(src, keyHex string) ([]byte, error) {
+	if !isWebUpdateSource(src) && keyHex == "" {
+		data, err := fetchManifest(src)
+		return stripBOM(data), err
+	}
+	if _, err := parseUpdatePublisherKey(keyHex); err != nil {
+		return nil, err
+	}
+	data, err := fetchManifest(src)
+	if err != nil {
+		return nil, err
+	}
+	sigSrc := src + ".sig"
+	if isWebUpdateSource(src) {
+		u, err := url.Parse(src)
+		if err != nil {
+			return nil, err
+		}
+		u.Path += ".sig"
+		if u.RawPath != "" {
+			u.RawPath += ".sig"
+		}
+		sigSrc = u.String()
+	}
+	signature, err := fetchManifest(sigSrc)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取更新签名: %w", err)
+	}
+	if err := verifySignedManifest(data, signature, keyHex); err != nil {
+		return nil, err
+	}
+	return stripBOM(data), nil
+}
+
+func verifySignedManifest(data, signature []byte, keyHex string) error {
+	key, err := parseUpdatePublisherKey(keyHex)
+	if err != nil {
+		return err
+	}
+	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(key, data, signature) {
+		return fmt.Errorf("更新清单发布签名无效")
+	}
+	return nil
+}
+
+func parseUpdatePublisherKey(keyHex string) (ed25519.PublicKey, error) {
+	key, err := hex.DecodeString(keyHex)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("客户端尚未配置有效的更新发布公钥")
+	}
+	return ed25519.PublicKey(key), nil
+}
+
+func isWebUpdateSource(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 func isAllowedRemoteUpdateURL(raw string) bool {
-	if strings.HasPrefix(raw, "https://") {
-		return true
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
 	}
-	if strings.HasPrefix(raw, "http://127.0.0.1:") || strings.HasPrefix(raw, "http://127.0.0.1/") ||
-		strings.HasPrefix(raw, "http://localhost:") || strings.HasPrefix(raw, "http://localhost/") {
-		return true
+	host := u.Hostname()
+	return u.Scheme == "https" || (u.Scheme == "http" && (strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()))
+}
+
+// newUpdateHTTPClient applies the transport policy to every redirect hop.
+// The first URL is checked by the caller.  A redirect from an HTTPS source to
+// plaintext HTTP is never followed, even when the HTTP endpoint is loopback.
+// Local HTTP remains available for the offline development path when the
+// update starts on loopback.
+func newUpdateHTTPClient(timeout time.Duration) *http.Client {
+	return newUpdateHTTPClientWithTransport(timeout, nil)
+}
+
+func newUpdateHTTPClientWithTransport(timeout time.Duration, transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("更新重定向次数过多")
+			}
+			if !isAllowedRemoteUpdateURL(req.URL.String()) {
+				return fmt.Errorf("拒绝重定向到不受支持的更新地址")
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+				!strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("拒绝 HTTPS 更新源降级到明文 HTTP")
+			}
+			return nil
+		},
 	}
-	return false
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -183,17 +311,20 @@ func isValidSHA256Hex(s string) bool {
 }
 
 func fetchManifest(src string) ([]byte, error) {
-	if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+	return fetchManifestWithClient(src, newUpdateHTTPClient(20*time.Second))
+}
+
+func fetchManifestWithClient(src string, client *http.Client) ([]byte, error) {
+	if !isWebUpdateSource(src) {
 		b, err := os.ReadFile(cleanWinPath(src))
 		if err != nil {
 			return nil, err
 		}
-		return stripBOM(b), nil
+		return b, nil
 	}
 	if !isAllowedRemoteUpdateURL(src) {
 		return nil, fmt.Errorf("拒绝明文 HTTP 更新源（远端必须使用 HTTPS）")
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Get(src)
 	if err != nil {
 		return nil, err
@@ -202,11 +333,14 @@ func fetchManifest(src string) ([]byte, error) {
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil {
 		return nil, err
 	}
-	return stripBOM(b), nil
+	if len(b) > 1<<20 {
+		return nil, fmt.Errorf("更新清单过大")
+	}
+	return b, nil
 }
 
 // stripBOM 去掉 UTF-8 BOM。
@@ -230,22 +364,26 @@ func cleanWinPath(p string) string {
 // DownloadUpdate 下载、校验、返回临时文件路径。
 // 校验不过就删掉临时文件并返回错误 —— 绝不留下半截的安装包。
 func DownloadUpdate(m UpdateManifest, onProgress func(done, total int64)) (string, error) {
+	return downloadUpdateWithClient(m, onProgress, newUpdateHTTPClient(30*time.Minute))
+}
+
+func downloadUpdateWithClient(m UpdateManifest, onProgress func(done, total int64), client *http.Client) (string, error) {
 	if m.URL == "" {
 		return "", fmt.Errorf("manifest 里没有下载地址")
+	}
+	if m.Size < 0 {
+		return "", fmt.Errorf("manifest 的安装包大小无效")
 	}
 	expectedSHA := strings.TrimSpace(m.SHA256)
 	if !isValidSHA256Hex(expectedSHA) {
 		return "", fmt.Errorf("manifest 缺少有效的 64 位 SHA256 校验值")
 	}
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("nyairo-update-%d.exe", time.Now().UnixNano()))
-
 	src := m.URL
 	var r io.ReadCloser
-	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+	if isWebUpdateSource(src) {
 		if !isAllowedRemoteUpdateURL(src) {
 			return "", fmt.Errorf("拒绝通过明文 HTTP 下载安装包（远端必须使用 HTTPS）")
 		}
-		client := &http.Client{Timeout: 30 * time.Minute}
 		resp, err := client.Get(src)
 		if err != nil {
 			return "", err
@@ -255,7 +393,13 @@ func DownloadUpdate(m UpdateManifest, onProgress func(done, total int64)) (strin
 			return "", fmt.Errorf("下载失败：HTTP %d", resp.StatusCode)
 		}
 		r = resp.Body
-		m.Size = resp.ContentLength
+		if m.Size > 0 && resp.ContentLength >= 0 && resp.ContentLength != m.Size {
+			r.Close()
+			return "", fmt.Errorf("安装包大小与更新清单不符")
+		}
+		if m.Size == 0 {
+			m.Size = resp.ContentLength
+		}
 	} else {
 		f, err := os.Open(cleanWinPath(src))
 		if err != nil {
@@ -263,15 +407,22 @@ func DownloadUpdate(m UpdateManifest, onProgress func(done, total int64)) (strin
 		}
 		r = f
 		if st, err := f.Stat(); err == nil {
-			m.Size = st.Size()
+			if m.Size > 0 && st.Size() != m.Size {
+				r.Close()
+				return "", fmt.Errorf("安装包大小与更新清单不符")
+			}
+			if m.Size == 0 {
+				m.Size = st.Size()
+			}
 		}
 	}
 	defer r.Close()
 
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	out, err := os.CreateTemp("", "nyairo-update-*.exe")
 	if err != nil {
 		return "", err
 	}
+	tmp := out.Name()
 
 	h := sha256.New()
 	var done int64
@@ -279,6 +430,11 @@ func DownloadUpdate(m UpdateManifest, onProgress func(done, total int64)) (strin
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
+			if m.Size > 0 && done+int64(n) > m.Size {
+				out.Close()
+				os.Remove(tmp)
+				return "", fmt.Errorf("安装包大小超过更新清单")
+			}
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				out.Close()
 				os.Remove(tmp)
@@ -299,7 +455,14 @@ func DownloadUpdate(m UpdateManifest, onProgress func(done, total int64)) (strin
 			return "", rerr
 		}
 	}
-	out.Close()
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	if m.Size > 0 && done != m.Size {
+		os.Remove(tmp)
+		return "", fmt.Errorf("安装包大小与更新清单不符")
+	}
 
 	got := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(got, expectedSHA) {
@@ -321,8 +484,10 @@ func min(a, b int) int {
 // InstallUpdate 用下载好的安装包替换当前版本。
 //
 // 这条路走静默安装而不是自己覆盖 exe：
-//   安装包会处理卸载旧版、写注册表、更新卸载器，
-//   自己覆盖 exe 会留下不一致的卸载记录。
+//
+//	安装包会处理卸载旧版、写注册表、更新卸载器，
+//	自己覆盖 exe 会留下不一致的卸载记录。
+//
 // gUpdating 表示"正在安装更新"。此时窗口关闭不能被当成"留托盘"，
 // 否则进程退不掉，安装器会一直判定关不掉而中止。
 var gUpdating atomic.Bool
@@ -351,6 +516,9 @@ func InstallUpdate(setupPath string) error {
 	// 写一个临时 .bat 最稳，也方便用户事后排查。
 	silentFlags := strings.Join([]string{"/SILENT", "--silent-setup", "/SUPPRESSMSGBOXES", "/NORESTART"}, " ")
 	batPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "nyairo", "apply-update.bat")
+	if err := os.MkdirAll(filepath.Dir(batPath), 0o700); err != nil {
+		return fmt.Errorf("创建更新目录失败：%w", err)
+	}
 	bat := fmt.Sprintf(`@echo off
 rem 由 nyairo 的更新流程生成：等旧进程退出 → 跑安装器 → 重新启动
 rem 安装器的详细日志在 update-install.log，出问题时先看它
@@ -384,6 +552,7 @@ del "%%~f0" >nul 2>&1
 
 	return nil
 }
+
 // ── 写一份本地 manifest（开发期与离线更新用）──────────────────────
 
 func writeLocalManifest(dir string, m UpdateManifest) error {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -217,6 +220,251 @@ func TestUpdaterRequiresHTTPSAndSHA256(t *testing.T) {
 		SHA256:  hex.EncodeToString(sum[:]),
 	}, nil); err == nil {
 		t.Fatalf("DownloadUpdate must reject non-loopback plaintext HTTP")
+	}
+}
+
+func TestUpdateHTTPSRedirectCannotReachPlaintextTarget(t *testing.T) {
+	var requests atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.WriteHeader(http.StatusOK) }))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/payload", http.StatusFound)
+	}))
+	defer secure.Close()
+	client := newUpdateHTTPClient(3 * time.Second)
+	client.Transport = secure.Client().Transport
+	_, err := client.Get(secure.URL)
+	if err == nil || !strings.Contains(err.Error(), "降级") {
+		t.Fatalf("HTTPS downgrade redirect accepted: %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("plaintext redirect target received %d requests", requests.Load())
+	}
+	client = newUpdateHTTPClientWithTransport(3*time.Second, secure.Client().Transport)
+	if _, err := fetchManifestWithClient(secure.URL+"/manifest", client); err == nil || !strings.Contains(err.Error(), "降级") {
+		t.Fatalf("manifest fetch accepted HTTPS downgrade: %v", err)
+	}
+	if _, err := downloadUpdateWithClient(UpdateManifest{
+		Version: "1.2.3",
+		URL:     secure.URL + "/installer",
+		SHA256:  strings.Repeat("a", 64),
+	}, nil, client); err == nil || !strings.Contains(err.Error(), "降级") {
+		t.Fatalf("installer download accepted HTTPS downgrade: %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("plaintext redirect target received %d requests through update entry points", requests.Load())
+	}
+	for _, raw := range []string{"https://user@nyairo.com/manifest", "https://nyairo.com", "http://127.0.0.1:1234/manifest", "http://[::1]:1234/manifest"} {
+		want := !strings.Contains(raw, "user@")
+		if got := isAllowedRemoteUpdateURL(raw); got != want {
+			t.Errorf("isAllowedRemoteUpdateURL(%q)=%v, want %v", raw, got, want)
+		}
+	}
+}
+
+func TestSignedUpdateManifestRejectsTampering(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(t.TempDir(), "latest.json")
+	data := []byte(`{"version":"1.2.3","url":"file:///tmp/setup.exe","sha256":"` + strings.Repeat("a", 64) + `"}`)
+	if err := os.WriteFile(manifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest+".sig", ed25519.Sign(privateKey, data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keyHex := hex.EncodeToString(publicKey)
+	signature, err := os.ReadFile(manifest + ".sig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySignedManifest(data, signature, keyHex); err != nil {
+		t.Fatalf("valid manifest signature rejected: %v", err)
+	}
+	if err := os.WriteFile(manifest, append(data, ' '), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tampered, _ := os.ReadFile(manifest)
+	if err := verifySignedManifest(tampered, signature, keyHex); err == nil {
+		t.Fatal("tampered manifest accepted")
+	}
+	if err := verifySignedManifest(data, signature, ""); err == nil {
+		t.Fatal("remote publisher key omission accepted")
+	}
+}
+
+func TestUpdateRemoteManifestValidationAndLoopbackDownload(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("signed-loopback-installer")
+	sum := sha256.Sum256(payload)
+	type signedFixture struct{ data, signature []byte }
+	var fixture atomic.Pointer[signedFixture]
+	setManifest := func(data, signature []byte) {
+		fixture.Store(&signedFixture{data: data, signature: signature})
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.URL.Path {
+		case "/latest.json":
+			_, _ = w.Write(fixture.Load().data)
+		case "/latest.json.sig":
+			_, _ = w.Write(fixture.Load().signature)
+		case "/setup.exe":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("NYAIRO_UPDATE_MANIFEST", srv.URL+"/latest.json?channel=stable")
+	originalKey := updatePublisherKeyHex
+	updatePublisherKeyHex = hex.EncodeToString(publicKey)
+	t.Cleanup(func() { updatePublisherKeyHex = originalKey })
+	valid := UpdateManifest{Version: "v1.2.3-rc1", URL: srv.URL + "/setup.exe", SHA256: hex.EncodeToString(sum[:])}
+
+	t.Run("signed BOM and loopback download", func(t *testing.T) {
+		raw, err := json.Marshal(valid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := append([]byte{0xef, 0xbb, 0xbf}, raw...)
+		setManifest(data, ed25519.Sign(privateKey, data))
+		st := CheckUpdate("1.0.0")
+		if st.Error != "" || !st.Checked || !st.Available || st.URL != valid.URL {
+			t.Fatalf("valid signed loopback manifest rejected: %+v", st)
+		}
+		path, err := DownloadUpdate(UpdateManifest{URL: st.URL, SHA256: st.SHA256}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(path)
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded payload mismatch: %q, %v", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*UpdateManifest)
+	}{
+		{"missing hash", func(m *UpdateManifest) { m.SHA256 = "" }},
+		{"invalid hash", func(m *UpdateManifest) { m.SHA256 = strings.Repeat("z", 64) }},
+		{"missing version", func(m *UpdateManifest) { m.Version = "" }},
+		{"invalid version", func(m *UpdateManifest) { m.Version = "2garbage.0" }},
+		{"overflowing version", func(m *UpdateManifest) { m.Version = strings.Repeat("9", 64) }},
+		{"empty version component", func(m *UpdateManifest) { m.Version = "2..0" }},
+		{"missing URL", func(m *UpdateManifest) { m.URL = "" }},
+		{"local file URL", func(m *UpdateManifest) { m.URL = "file:///tmp/setup.exe" }},
+		{"remote plaintext URL", func(m *UpdateManifest) { m.URL = "http://example.invalid/setup.exe" }},
+		{"credential URL", func(m *UpdateManifest) { m.URL = "https://user@example.invalid/setup.exe" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := valid
+			tc.mutate(&m)
+			data, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setManifest(data, ed25519.Sign(privateKey, data))
+			st := CheckUpdate("1.0.0")
+			if st.Error == "" || st.Checked || st.Available || st.URL != "" || st.SHA256 != "" {
+				t.Fatalf("malformed signed manifest exposed as usable: %+v", st)
+			}
+		})
+	}
+	for _, raw := range []string{"null", "{}", "[]", "{", `{"version":"2.0.0"} {}`} {
+		t.Run("invalid JSON shape "+raw, func(t *testing.T) {
+			data := []byte(raw)
+			setManifest(data, ed25519.Sign(privateKey, data))
+			st := CheckUpdate("1.0.0")
+			if st.Error == "" || st.Checked || st.Available {
+				t.Fatalf("invalid signed JSON accepted: %+v", st)
+			}
+		})
+	}
+	t.Run("tampered remote bytes", func(t *testing.T) {
+		data, _ := json.Marshal(valid)
+		setManifest(append(data, ' '), ed25519.Sign(privateKey, data))
+		st := CheckUpdate("1.0.0")
+		if st.Error == "" || st.Available || st.Checked {
+			t.Fatalf("tampered remote manifest accepted: %+v", st)
+		}
+	})
+	t.Run("untrusted signatures", func(t *testing.T) {
+		_, otherKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(valid)
+		for _, signature := range [][]byte{nil, {1}, ed25519.Sign(otherKey, data)} {
+			setManifest(data, signature)
+			st := CheckUpdate("1.0.0")
+			if st.Error == "" || st.Available || st.Checked || st.URL != "" {
+				t.Fatalf("untrusted remote signature accepted: %+v", st)
+			}
+		}
+	})
+	t.Run("missing key sends no request", func(t *testing.T) {
+		updatePublisherKeyHex = ""
+		before := requests.Load()
+		st := CheckUpdate("1.0.0")
+		if st.Error == "" || st.Available || st.Checked || requests.Load() != before {
+			t.Fatalf("unsigned loopback source fetched or accepted: %+v, requests %d -> %d", st, before, requests.Load())
+		}
+	})
+	t.Run("offline manifest needs no publisher key", func(t *testing.T) {
+		dir := t.TempDir()
+		m := valid
+		m.URL = filepath.Join(dir, "setup.exe")
+		if err := os.WriteFile(m.URL, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeLocalManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("NYAIRO_UPDATE_MANIFEST", filepath.Join(dir, "latest.json"))
+		before := requests.Load()
+		st := CheckUpdate("1.0.0")
+		if st.Error != "" || !st.Checked || !st.Available || requests.Load() != before {
+			t.Fatalf("offline manifest rejected or fetched over network: %+v", st)
+		}
+	})
+}
+
+func TestUpdateDownloadRejectsIncompleteAndTamperedPayloads(t *testing.T) {
+	payload := []byte("verified-installer")
+	sum := sha256.Sum256(payload)
+	for _, mode := range []string{"tampered", "truncated"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMP", dir)
+			t.Setenv("TEMP", dir)
+			t.Setenv("TMPDIR", dir)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "truncated" {
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)+1))
+					_, _ = w.Write(payload)
+					return
+				}
+				_, _ = w.Write([]byte("modified-installer"))
+			}))
+			defer srv.Close()
+			path, err := DownloadUpdate(UpdateManifest{URL: srv.URL, SHA256: hex.EncodeToString(sum[:])}, nil)
+			if err == nil || path != "" {
+				t.Fatalf("unverified installer returned: %q, %v", path, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("rejected download left temporary files: %v, %v", entries, err)
+			}
+		})
 	}
 }
 

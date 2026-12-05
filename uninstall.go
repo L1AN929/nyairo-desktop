@@ -239,7 +239,7 @@ func removeShortcutsAndUninstallRegistry() {
 
 func isSafeToRemoveInstallDir(dir string) bool {
 	dir = filepath.Clean(strings.TrimSpace(dir))
-	if len(dir) < 6 || dir[1] != ':' {
+	if len(dir) < 6 || dir[1] != ':' || !filepath.IsAbs(dir) {
 		return false
 	}
 	// 保护开发者源码仓库：只要目录下存在 main.go 或 go.mod，绝不删除
@@ -252,23 +252,56 @@ func isSafeToRemoveInstallDir(dir string) bool {
 	return true
 }
 
-func scheduleSelfDeleteProgramDir(dir string) {
+func programDirCleanupCommand(dir string) (*exec.Cmd, error) {
+	dir = filepath.Clean(strings.TrimSpace(dir))
 	if !isSafeToRemoveInstallDir(dir) {
+		return nil, errors.New("拒绝清理不安全的安装目录")
+	}
+	// 路径仅作为 PowerShell 字符串数据传入。原生卸载只移除已知文件，
+	// 用户保存的文件和非空目录保留；dist 链接也不能成为删除外部文件的入口。
+	script := "$installDir = '" + strings.ReplaceAll(dir, "'", "''") + "'\n" + `
+Start-Sleep -Seconds 2
+$root = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
+if ($null -eq $root -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 0 }
+if ([IO.File]::Exists([IO.Path]::Combine($installDir, 'main.go')) -or
+    [IO.File]::Exists([IO.Path]::Combine($installDir, 'go.mod'))) { exit 0 }
+$files = @(
+    'nyairo.exe', 'nyairo.exe.old', 'nyairo.exe.tmp', 'icon.ico',
+    'unins000.exe', 'unins000.dat', 'unins000.msg', 'wizard-large.bmp', 'wizard-small.bmp'
+)
+$dist = [IO.Path]::Combine($installDir, 'dist')
+$distItem = Get-Item -LiteralPath $dist -Force -ErrorAction SilentlyContinue
+if ($null -ne $distItem -and -not ($distItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    try { [IO.File]::Delete([IO.Path]::Combine($dist, 'bootstrap.sh')) } catch {}
+    try { [IO.Directory]::Delete($dist, $false) } catch {}
+}
+for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    $pending = $false
+    foreach ($name in $files) {
+        $path = [IO.Path]::Combine($installDir, $name)
+        try { [IO.File]::Delete($path) } catch {}
+        if ([IO.File]::Exists($path)) { $pending = $true }
+    }
+    if (-not $pending) { break }
+    Start-Sleep -Milliseconds 250
+}
+try { [IO.Directory]::Delete($installDir, $false) } catch {}
+exit 0
+`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellUTF16LEBase64(script))
+	hideWindow(cmd)
+	return cmd, nil
+}
+
+func scheduleSelfDeleteProgramDir(dir string) {
+	cmd, err := programDirCleanupCommand(dir)
+	if err != nil {
 		return
 	}
-	uninsCand := filepath.Join(dir, "unins000.exe")
-	var cmdline string
-	if _, err := os.Stat(uninsCand); err == nil {
-		cmdline = fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & "%s" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART >nul 2>&1 & rmdir /s /q "%s" >nul 2>&1`, uninsCand, dir)
-	} else {
-		cmdline = fmt.Sprintf(`ping 127.0.0.1 -n 3 >nul & rmdir /s /q "%s" >nul 2>&1`, dir)
-	}
-	cmd := exec.Command("cmd.exe", "/C", cmdline)
-	hideWindow(cmd)
 	_ = cmd.Start()
 }
 
-func handleUninstall() {
+func handleUninstall(removeProgram bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			writePanic("uninstall", r, nil)
@@ -297,7 +330,10 @@ func handleUninstall() {
 	_ = os.RemoveAll(filepath.Join(appDataDir(), "webview"))
 	_ = os.Remove(filepath.Join(appDataDir(), "panic.log"))
 
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		scheduleSelfDeleteProgramDir(filepath.Dir(exe))
+	// Inno 已在卸载中时只做后台收尾，由它移除跟踪的程序文件。
+	if removeProgram {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			scheduleSelfDeleteProgramDir(filepath.Dir(exe))
+		}
 	}
 }

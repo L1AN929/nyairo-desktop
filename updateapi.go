@@ -63,14 +63,26 @@ func (d *Desktop) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]any{"ok": false})
 		return
 	}
-	gUpd.set("checking", "正在检查…")
+	gUpd.mu.Lock()
+	if gUpd.phase == "checking" || gUpd.phase == "downloading" || gUpd.phase == "installing" {
+		gUpd.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"ok": false, "reason": "正在进行中"})
+		return
+	}
+	gUpd.phase = "checking"
+	gUpd.detail = "正在检查…"
+	gUpd.mu.Unlock()
 	go func() {
 		st := CheckUpdate(versionLabel)
 		gUpd.mu.Lock()
 		gUpd.status = st
 		gUpd.err = st.Error
-		gUpd.ready = ""   // 每次检查都丢掉上次下载好的包，避免装到旧东西
+		if gUpd.ready != "" {
+			_ = os.Remove(gUpd.ready)
+		}
+		gUpd.ready = "" // 每次检查都丢掉上次下载好的包，避免装到旧东西
 		gUpd.progress = 0
+		gUpd.doneBytes, gUpd.totalBytes = 0, 0
 		switch {
 		case st.Source == "":
 			// 没配更新源：这不是"已是最新"，也不是错误，是"还没设"
@@ -99,7 +111,7 @@ func (d *Desktop) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gUpd.mu.Lock()
-	if gUpd.phase == "downloading" || gUpd.phase == "installing" {
+	if gUpd.phase == "checking" || gUpd.phase == "downloading" || gUpd.phase == "installing" || gUpd.phase == "ready" {
 		gUpd.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"ok": false, "reason": "正在进行中"})
 		return
@@ -113,10 +125,12 @@ func (d *Desktop) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 		Version: gUpd.status.Latest,
 		URL:     gUpd.status.URL,
 		SHA256:  gUpd.status.SHA256,
+		Size:    gUpd.status.Size,
 		Notes:   gUpd.status.Notes,
 	}
 	gUpd.phase = "downloading"
 	gUpd.progress = 0
+	gUpd.doneBytes, gUpd.totalBytes = 0, m.Size
 	gUpd.detail = "正在下载…"
 	gUpd.err = ""
 	gUpd.mu.Unlock()
@@ -162,14 +176,16 @@ func (d *Desktop) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
 	gUpd.mu.Lock()
 	path := gUpd.ready
 	phase := gUpd.phase
-	gUpd.mu.Unlock()
 
 	if phase != "ready" || path == "" {
+		gUpd.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"ok": false, "reason": "还没有下载好的更新"})
 		return
 	}
 
-	gUpd.set("installing", "正在安装，程序会自动重启…")
+	gUpd.phase = "installing"
+	gUpd.detail = "正在安装，程序会自动重启…"
+	gUpd.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "installing": true})
 
 	if err := InstallUpdate(path); err != nil {
@@ -193,7 +209,7 @@ func startUpdatePolling() {
 		time.Sleep(20 * time.Second)
 		st := CheckUpdate(versionLabel)
 		gUpd.mu.Lock()
-		if st.Error == "" && st.Available {
+		if st.Error == "" && st.Available && gUpd.phase == "idle" {
 			gUpd.status = st
 			gUpd.phase = "available"
 			gUpd.detail = "有新版本 " + st.Latest

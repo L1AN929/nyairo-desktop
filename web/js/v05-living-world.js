@@ -1617,35 +1617,47 @@
       host.innerHTML = '<div class="v05-phone-item"><div class="v05-phone-item-t">床头手机连回屋里（局域网同屋窗）</div><div class="v05-phone-item-b">正在检查局域网开关状态...</div></div>';
     }
     let st;
+    let loadError = "";
     try {
       st = await apiGet("/api/v05/lan-mobile");
+      if (!st || st.ok === false) throw new Error((st && (st.reason || st.error)) || "无法读取连接状态");
     } catch (e) {
-      st = { ok: false, enabled: false };
+      st = { ok: false, enabled: false, available_lan_ips: [] };
+      loadError = "读取连接状态失败，请刷新重试。";
     }
     const scrollBeforeSwap = capturePhoneScrollTop(host, opts);
     const targetScroll = (typeof savedScroll === "number" && savedScroll > 0) ? savedScroll : scrollBeforeSwap;
     const enabled = !!(st && st.enabled);
+    const availableIPs = Array.isArray(st.available_lan_ips) ? st.available_lan_ips : [];
+    const sessions = Array.isArray(st.active_session_ids) ? st.active_session_ids : [];
     host.innerHTML =
       '<div class="v05-phone-item">' +
         '<div class="v05-phone-item-t">床头手机连回屋里（同 Wi-Fi 局域网）</div>' +
         '<div class="v05-phone-item-b">' +
-          '<div>' + esc((st && st.privacy_note_cn) || "默认关闭；开启后同一 Wi-Fi 下手机浏览器打开下方网址就能看屋里近况。") + '</div>' +
+          '<div>' + esc((st && st.privacy_note_cn) || "默认关闭；需要手机信任的 TLS 证书。") + '</div>' +
           (enabled
             ? '<div class="v05-lw-controls" style="margin-top:8px;gap:10px">' +
                 '<div id="v05LanSvgWrap" class="v05-lw-qr-wrap" style="background:#fffdf8"></div>' +
                 '<div style="flex:1;min-width:170px">' +
-                  '<div><strong>状态：</strong>已开启（已连设备 ' + esc(st.active_clients || 0) + ' 台）</div>' +
-                  '<div><strong>核对短码：</strong>' + esc(st.pairing_code || "") + '</div>' +
+                  '<div><strong>状态：</strong>已开启（最近 15 分钟活跃设备 ' + esc(st.active_clients || 0) + ' 台）</div>' +
+                  '<div><strong>已配对会话（24 小时有效）：</strong>' + (sessions.length ? sessions.map(function (id) { return '<span class="v05-lan-device" style="display:inline-flex;gap:4px;margin:3px"><code>' + esc(id) + '</code><button type="button" class="v05-btn-sm" data-v05-lan-revoke="' + esc(id) + '">撤销</button></span>'; }).join("") : "暂无") + '</div>' +
+                  '<div><strong>一次性配对码（5 分钟有效）：</strong>' + (st.pairing_code ? esc(st.pairing_code) : '已使用或已过期，点击“添加设备配对码”生成新码。') + '</div>' +
+                  '<div style="word-break:break-all;margin-top:3px"><strong>证书 SHA-256：</strong>' + esc(st.certificate_sha256 || "") + '</div>' +
                   '<div style="word-break:break-all;margin-top:3px"><code id="v05LanUrlText">' + esc(st.mobile_url || "") + '</code></div>' +
                   '<div class="v05-lw-controls" style="margin-top:6px">' +
                     '<button type="button" class="v05-btn-sm" id="v05LanCopyBtn">复制手机链接</button>' +
-                    '<button type="button" class="v05-btn-sm" id="v05LanRotateBtn">换新口令</button>' +
+                    '<button type="button" class="v05-btn-sm" id="v05LanPairBtn">添加设备配对码</button><button type="button" id="v05LanRefreshBtn" class="v05-btn-sm">刷新设备列表</button>' +
+                    '<button type="button" class="v05-btn-sm" id="v05LanRotateBtn">换码并撤销全部设备</button>' +
                     '<button type="button" class="v05-btn-sm" id="v05LanDisableBtn">立刻断开</button>' +
                   '</div>' +
                 '</div>' +
               '</div>'
-            : '<div style="margin-top:8px"><button type="button" class="v05-btn-sm" id="v05LanEnableBtn">开启局域网手机连接</button></div>') +
-          '<div id="v05LanFeedback" class="v05-lw-feedback"></div>' +
+            : '<div style="margin-top:8px"><label for="v05LanBindIp">选择局域网 IPv4 网卡</label> <select id="v05LanBindIp">' +
+                availableIPs.map(function (ip) { return '<option value="' + esc(ip) + '">' + esc(ip) + '</option>'; }).join("") +
+                '</select> <button type="button" class="v05-btn-sm" id="v05LanEnableBtn"' + (availableIPs.length ? '' : ' disabled') + '>开启局域网手机连接</button>' +
+                (!availableIPs.length && !loadError ? '<div>未找到可用的私有 IPv4 网卡，请连接 Wi-Fi 后刷新。</div>' : '') +
+                '<button type="button" class="v05-btn-sm" id="v05LanRefreshBtn">刷新设备列表</button></div>') +
+          '<div id="v05LanFeedback" class="v05-lw-feedback" role="status">' + esc(loadError) + '</div>' +
         '</div>' +
       '</div>';
 
@@ -1657,29 +1669,49 @@
       if (wrap) wrap.innerHTML = st.pairing_svg;
     }
 
-    const runLan = async (act) => {
+    const runLan = async (act, extra) => {
       const prevTop = capturePhoneScrollTop(host);
-      const res = await apiPost("/api/v05/lan-mobile", { action: act });
+      host.querySelectorAll("button").forEach(function (button) { button.disabled = true; });
+      let message;
+      try {
+        const res = await apiPost("/api/v05/lan-mobile", Object.assign({ action: act }, extra || {}));
+        message = res.ok ? (act === "disable" ? "已经关闭端口，手机连接已全部断开。" : act === "new_pairing" ? "新设备配对码已生成，现有设备仍可使用。" : "局域网配对已更新。") : ("操作失败：" + (res.reason || res.error || "请重试"));
+      } catch (e) {
+        message = "请求失败，请检查连接状态后重试。";
+      }
       await renderLanMobileCard(host, { preserveScrollTop: prevTop });
       const fb = host.querySelector("#v05LanFeedback");
-      if (fb) fb.textContent = res.ok ? (act === "disable" ? "已经关闭端口，手机连接已全部断开。" : "局域网配对已更新。") : ("操作失败：" + (res.reason || res.error || ""));
+      if (fb) fb.textContent = message + (fb.textContent ? " " + fb.textContent : "");
       restorePhoneScrollTop(host, prevTop);
     };
 
     const enBtn = host.querySelector("#v05LanEnableBtn");
-    if (enBtn) enBtn.addEventListener("click", () => runLan("enable"));
+    if (enBtn) enBtn.addEventListener("click", () => {
+      const select = host.querySelector("#v05LanBindIp");
+      runLan("enable", { bind_addr: select ? select.value + ":0" : "" });
+    });
+    const refreshBtn = host.querySelector("#v05LanRefreshBtn");
+    if (refreshBtn) refreshBtn.addEventListener("click", () => renderLanMobileCard(host));
     const disBtn = host.querySelector("#v05LanDisableBtn");
     if (disBtn) disBtn.addEventListener("click", () => runLan("disable"));
     const rotBtn = host.querySelector("#v05LanRotateBtn");
     if (rotBtn) rotBtn.addEventListener("click", () => runLan("rotate_token"));
+    const pairBtn = host.querySelector("#v05LanPairBtn");
+    if (pairBtn) pairBtn.addEventListener("click", () => runLan("new_pairing"));
+    host.querySelectorAll("[data-v05-lan-revoke]").forEach(function (button) {
+      button.addEventListener("click", function () { runLan("revoke_device", { session_id: button.getAttribute("data-v05-lan-revoke") }); });
+    });
     const copyBtn = host.querySelector("#v05LanCopyBtn");
-    if (copyBtn) copyBtn.addEventListener("click", () => {
+    if (copyBtn) copyBtn.addEventListener("click", async () => {
       const txt = (st && st.mobile_url) || "";
-      if (navigator.clipboard && txt) {
-        navigator.clipboard.writeText(txt).catch(() => {});
-      }
       const fb = host.querySelector("#v05LanFeedback");
-      if (fb) fb.textContent = "链接已复制，发到同一 Wi-Fi 的手机浏览器打开即可。";
+      try {
+        if (!navigator.clipboard || !txt) throw new Error("剪贴板不可用");
+        await navigator.clipboard.writeText(txt);
+        if (fb) fb.textContent = "链接已复制。在同一 Wi-Fi 的手机浏览器打开，再输入上面的一次性配对码。";
+      } catch (e) {
+        if (fb) fb.textContent = "复制失败，请手动选中上方 HTTPS 链接，发到同一 Wi-Fi 的手机。";
+      }
     });
   }
 

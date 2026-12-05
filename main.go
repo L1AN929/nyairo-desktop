@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	versionLabel = "0.9.2"
+	versionLabel = "1.0.0"
 	startHidden  bool   // --hidden：只驻留托盘，不弹窗
 	startRoute   string // setup / uninstall / install：启动时直达对应原生向导视图
 
@@ -513,8 +513,8 @@ func main() {
 	for _, a := range os.Args[1:] {
 		al := strings.ToLower(strings.TrimSpace(a))
 		switch al {
-		case "--uninstall":
-			handleUninstall()
+		case "--uninstall", "--uninstall-inno":
+			handleUninstall(al != "--uninstall-inno")
 			return
 		case "/silent", "/verysilent", "--silent-install", "--silent-setup":
 			handleSilentSetup()
