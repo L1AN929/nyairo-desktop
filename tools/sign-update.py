@@ -69,6 +69,23 @@ def sign(manifest_path, installer):
         tmp.unlink(missing_ok=True)
 
 
+def sign_file(target_path):
+    key = keypair()
+    if key.public_key().public_bytes_raw().hex() != PUBLIC.read_text(encoding="ascii").strip():
+        raise SystemExit("Public key mismatch. Check the signing profile.")
+    raw = target_path.read_bytes()
+    signature = key.sign(raw)
+    key.public_key().verify(signature, raw)
+    target = target_path.with_name(target_path.name + ".sig")
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as file:
+        tmp = Path(file.name)
+        file.write(signature)
+    try:
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -76,8 +93,12 @@ if __name__ == "__main__":
     release = commands.add_parser("sign", help="verify installer fields and sign the exact JSON bytes")
     release.add_argument("manifest", type=Path)
     release.add_argument("installer", type=Path)
+    detached = commands.add_parser("sign-file", help="sign exact bytes of a release checksum file")
+    detached.add_argument("target", type=Path)
     args = parser.parse_args()
     if args.command == "init":
         initialize()
-    else:
+    elif args.command == "sign":
         sign(args.manifest, args.installer)
+    else:
+        sign_file(args.target)

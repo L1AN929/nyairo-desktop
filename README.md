@@ -1,8 +1,8 @@
-# nyairo 桌面端（Windows 原生客户端 · v1.0.0）
+# nyairo 桌面端（Windows 原生客户端 · v1.0.1）
 
 <p align="center">
   <a href="https://github.com/L1AN929/nyairo"><img src="https://img.shields.io/badge/core_runtime-L1AN929%2Fnyairo-334155.svg" alt="Core Runtime"></a>
-  <a href="https://github.com/L1AN929/nyairo/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-0284c7.svg" alt="Release v1.0.0"></a>
+  <a href="https://github.com/L1AN929/nyairo/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/release-v1.0.1-0284c7.svg" alt="Release v1.0.1"></a>
   <a href="https://nyairo.com/"><img src="https://img.shields.io/badge/website-nyairo.com-0ea5e9.svg" alt="Website"></a>
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/community-LINUX%20DO-f59e0b.svg" alt="LINUX DO"></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-1f2937.svg" alt="Apache-2.0 License">
@@ -14,9 +14,9 @@
 
 ## 快速概览
 
-- **当前稳定版安装包**：`nyairo-1.0.0-setup.exe`（免管理员权限安装）
-- **安装包下载与校验**：[nyairo.com](https://nyairo.com/) · [GitHub Releases v1.0.0](https://github.com/L1AN929/nyairo/releases/tag/v1.0.0)
-- **后端版本**：首次部署下载并校验 `v1.0.0`。从旧版升级请按 [v1.0.0 升级说明](https://github.com/L1AN929/nyairo/blob/v1.0.0/UPDATE.md)操作。新版启动时会为匹配的实例选中已迁移的后端，并继续使用原个人存档。
+- **当前稳定版安装包**：`nyairo-1.0.1-setup.exe`（免管理员权限安装）
+- **安装包下载与校验**：[nyairo.com](https://nyairo.com/) · [GitHub Releases v1.0.1](https://github.com/L1AN929/nyairo/releases/tag/v1.0.1)
+- **后端版本**：首次部署下载并校验 `v1.0.1`。从旧版升级请按 [v1.0.1 升级说明](https://github.com/L1AN929/nyairo/blob/v1.0.1/UPDATE.md)操作。新版启动时会为匹配的实例选中已迁移的后端，并继续使用原个人存档。
 - **开源协议**：[Apache-2.0](LICENSE)
 - **安装与数据路径**：
   - 桌面端程序：`%LOCALAPPDATA%\Programs\nyairo`
@@ -62,7 +62,7 @@ $publisher = (Get-Content -Raw tools/update-publisher.pub).Trim()
 if ($publisher -notmatch '^[a-f0-9]{64}$') { throw "更新公钥格式错误" }
 go build -ldflags "-H=windowsgui -s -w -X main.updatePublisherKeyHex=$publisher" -o nyairo.exe .
 
-# 打包 Windows 安装程序（输出至 dist\out\nyairo-1.0.0-setup.exe）
+# 打包 Windows 安装程序（输出至 dist\out\nyairo-1.0.1-setup.exe）
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
@@ -71,7 +71,7 @@ go build -ldflags "-H=windowsgui -s -w -X main.updatePublisherKeyHex=$publisher"
 发布下一版时复用 `tools/update-publisher.pub`。在签发 1.0 的 Windows 用户下，使用装有 `cryptography` 和 `pywin32` 的 Python 运行以下命令。先填写 `latest.json` 中新版本的安装器文件名、URL、字节数与 SHA-256。
 
 ```powershell
-python tools/sign-update.py sign .\latest.json .\nyairo-1.0.1-setup.exe
+python tools/sign-update.py sign .\latest.json .\nyairo-1.0.2-setup.exe
 ```
 
 先上传版本化安装器和同名 `.sha256`，再将 `latest.json` 和 64 字节的 `latest.json.sig` 同步发布到官网 `/downloads/`。保留清单和签名的原始字节。签发密钥保存在 `%LOCALAPPDATA%\NyairoReleaseSigning\publisher.dpapi`，由 Windows 当前用户的 DPAPI 保护。为保持签发能力，备份时需保留可恢复的 Windows 用户配置和 DPAPI 主密钥。源码包只携带公钥。

@@ -39,22 +39,24 @@ var (
 type pairedSessionCtxKey struct{}
 
 type Desktop struct {
-	cfg                Config
-	sup                *Supervisor
-	addr               string
-	srv                *http.Server
-	bootToken          string
-	sessionToken       string
-	pairedSessionToken string
-	csrfToken          string
-	phoneCSRFMu        sync.Mutex
-	phoneCSRFVal       string
-	phoneCSRFPort      int
-	pairMu             sync.Mutex
-	pairTokens         map[string]time.Time
-	allowTailscaleHost bool
-	lastKnownModel     string
-	skipOSExitForTest  bool
+	cfg                 Config
+	sup                 *Supervisor
+	addr                string
+	srv                 *http.Server
+	bootMu              sync.Mutex
+	bootToken           string
+	sessionToken        string
+	pairedSessionToken  string
+	csrfToken           string
+	phoneCSRFMu         sync.Mutex
+	phoneCSRFVal        string
+	phoneCSRFPort       int
+	pairMu              sync.Mutex
+	pairTokens          map[string]time.Time
+	allowTailscaleHost  bool
+	pinnedTailscaleHost string
+	lastKnownModel      string
+	skipOSExitForTest   bool
 }
 
 func NewDesktop(cfg Config, sup *Supervisor) *Desktop {
@@ -67,6 +69,31 @@ func NewDesktop(cfg Config, sup *Supervisor) *Desktop {
 		csrfToken:          mustRandomHex(32),
 		pairTokens:         make(map[string]time.Time),
 	}
+}
+
+func (d *Desktop) ensureBootToken() string {
+	if d == nil {
+		return ""
+	}
+	d.bootMu.Lock()
+	defer d.bootMu.Unlock()
+	if strings.TrimSpace(d.bootToken) == "" {
+		d.bootToken = mustRandomHex(32)
+	}
+	return d.bootToken
+}
+
+func (d *Desktop) consumeBootToken(cand string) bool {
+	if d == nil {
+		return false
+	}
+	d.bootMu.Lock()
+	defer d.bootMu.Unlock()
+	if cand == "" || d.bootToken == "" || !constantTimeEq(cand, d.bootToken) {
+		return false
+	}
+	d.bootToken = ""
+	return true
 }
 
 func (d *Desktop) ensurePairedSessionToken() string {
@@ -159,8 +186,53 @@ func (d *Desktop) requireLocalDeployer(w http.ResponseWriter, r *http.Request) b
 	return true
 }
 
+func isAllowedForPairedSession(reqPath, method string) bool {
+	if reqPath == "" || strings.Contains(reqPath, "..") || strings.Contains(reqPath, "//") {
+		return false
+	}
+	isRead := method == http.MethodGet || method == http.MethodHead
+	switch reqPath {
+	case "/", "/index.html", "/favicon.ico", "/logo.png", "/logo-dark.png", "/wordmark.png", "/wordmark-dark.png":
+		return isRead
+	case "/api/version", "/api/health", "/api/identity", "/api/v07/pair-access":
+		return isRead
+	case "/api/talk", "/api/talk/stream", "/api/talk/stop", "/api/history", "/api/sessions", "/api/session":
+		return true
+	}
+	for _, staticPrefix := range []string{"/styles/", "/js/", "/media/"} {
+		if strings.HasPrefix(reqPath, staticPrefix) {
+			return isRead
+		}
+	}
+	for _, blocked := range []string{
+		"/api/v07/backup",
+		"/api/v07/setup",
+		"/api/v07/uninstall",
+		"/api/v07/suitcase",
+		"/api/v07/v02-governance",
+		"/api/v07/v02-runtime-migration",
+		"/api/v05/lan-mobile",
+		"/api/v05/window-roof",
+		"/api/v05/world-editor/open",
+		"/api/v05/companion-web/open",
+		"/api/v05/memory/control",
+		"/api/v05/memory/enable",
+		"/api/v05/model/test",
+	} {
+		if reqPath == blocked || strings.HasPrefix(reqPath, blocked+"/") {
+			return false
+		}
+	}
+	for _, prefix := range []string{"/api/v05/", "/api/v05-stage/", "/api/v07/", "/api/v08/", "/api/v09/"} {
+		if strings.HasPrefix(reqPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // wrapPairedSessionMux 让通用桌面会话中间件同时接纳本机 sessionToken 与远程配对 pairedSessionToken，
-// 同时向后续路由完整保留原始 pairedSessionToken Cookie / Context 标记，确保 GAP-07 部署者专属动作精准拦截远程配对会话。
+// 同时向后续路由完整保留原始 pairedSessionToken Cookie / Context 标记，并严格限制远程配对会话仅能访问白名单路由。
 func (d *Desktop) wrapPairedSessionMux(mux http.Handler) http.Handler {
 	type origCreds struct {
 		cookies []string
@@ -179,6 +251,18 @@ func (d *Desktop) wrapPairedSessionMux(mux http.Handler) http.Handler {
 			} else {
 				r.Header.Del("Authorization")
 			}
+		}
+		isPaired, _ := r.Context().Value(pairedSessionCtxKey{}).(bool)
+		if (isPaired || d.isAllowedTailscaleHost(r.Host)) &&
+			r.URL.Path != "/__nyairo_boot" && r.URL.Path != "/__nyairo_pair" &&
+			!isAllowedForPairedSession(r.URL.Path, r.Method) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":          false,
+				"error":       "DEPLOYER_LOCAL_ONLY",
+				"reason_code": "DEPLOYER_LOCAL_ONLY",
+				"reason":      "这项本机管理与配置操作仅限在电脑本机窗口操作",
+			})
+			return
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -306,40 +390,62 @@ func (d *Desktop) syncWindowTitle(name string) {
 	}
 }
 
-func (d *Desktop) isAllowedTailscaleHost(hostHdr string) bool {
-	if d == nil {
-		return false
-	}
-	d.pairMu.Lock()
-	enabled := d.allowTailscaleHost
-	d.pairMu.Unlock()
-	if !enabled {
-		return false
-	}
+func normalizeTailscaleHost(hostHdr string) (string, bool) {
 	h := strings.TrimSpace(hostHdr)
 	if h == "" {
-		return false
+		return "", false
 	}
 	if splitHost, _, err := net.SplitHostPort(h); err == nil {
 		h = splitHost
 	} else if strings.Contains(h, ":") {
-		return false
+		return "", false
 	}
 	h = strings.ToLower(strings.TrimSpace(h))
-	if len(h) <= len(".ts.net") || !strings.HasSuffix(h, ".ts.net") || strings.HasPrefix(h, ".") || strings.Contains(h, "..") {
+	if !strings.HasSuffix(h, ".ts.net") {
+		return "", false
+	}
+	rest := strings.TrimSuffix(h, ".ts.net")
+	if strings.Count(rest, ".") != 1 {
+		return "", false
+	}
+	parts := strings.Split(rest, ".")
+	for _, lbl := range parts {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", false
+			}
+		}
+	}
+	return h, true
+}
+
+func (d *Desktop) isAllowedTailscaleHost(hostHdr string) bool {
+	if d == nil {
 		return false
 	}
-	for i := 0; i < len(h); i++ {
-		c := h[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
-			return false
-		}
+	h, ok := normalizeTailscaleHost(hostHdr)
+	if !ok {
+		return false
+	}
+	d.pairMu.Lock()
+	enabled := d.allowTailscaleHost
+	pinned := d.pinnedTailscaleHost
+	d.pairMu.Unlock()
+	if !enabled {
+		return false
+	}
+	if pinned != "" {
+		return h == pinned
 	}
 	return true
 }
 
 func (d *Desktop) BootURL() string {
-	return "http://" + d.addr + "/__nyairo_boot?t=" + d.bootToken
+	return "http://" + d.addr + "/__nyairo_boot?t=" + d.ensureBootToken()
 }
 
 var (
@@ -1182,7 +1288,7 @@ func (d *Desktop) Listen() (string, error) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false})
 			return
 		}
-		if !constantTimeEq(strings.TrimSpace(r.URL.Query().Get("t")), d.bootToken) {
+		if !d.consumeBootToken(strings.TrimSpace(r.URL.Query().Get("t"))) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "reason": "INVALID_BOOT_TOKEN"})
 			return
 		}
@@ -1222,6 +1328,11 @@ func (d *Desktop) Listen() (string, error) {
 			if cand != "" && constantTimeEq(cand, k) {
 				matched = true
 				delete(d.pairTokens, k)
+			}
+		}
+		if matched {
+			if tsHost, ok := normalizeTailscaleHost(r.Host); ok && d.pinnedTailscaleHost == "" {
+				d.pinnedTailscaleHost = tsHost
 			}
 		}
 		d.pairMu.Unlock()
@@ -1337,6 +1448,9 @@ func (d *Desktop) handleV07PairAccess(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case http.MethodPost:
+		if !d.requireLocalDeployer(w, r) {
+			return
+		}
 		var req struct {
 			EnableTailscale *bool `json:"enable_tailscale"`
 		}
@@ -1372,6 +1486,9 @@ func (d *Desktop) handleV07PairAccess(w http.ResponseWriter, r *http.Request) {
 		d.pairTokens[tok] = now.Add(15 * time.Minute)
 		if req.EnableTailscale != nil {
 			d.allowTailscaleHost = *req.EnableTailscale
+			if !*req.EnableTailscale {
+				d.pinnedTailscaleHost = ""
+			}
 		}
 		tsEnabled := d.allowTailscaleHost
 		d.pairMu.Unlock()

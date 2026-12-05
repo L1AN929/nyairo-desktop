@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	versionLabel = "1.0.0"
+	versionLabel = "1.0.1"
 	startHidden  bool   // --hidden：只驻留托盘，不弹窗
 	startRoute   string // setup / uninstall / install：启动时直达对应原生向导视图
 

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -79,6 +80,11 @@ func (d *Desktop) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		gUpd.err = st.Error
 		if gUpd.ready != "" {
 			_ = os.Remove(gUpd.ready)
+		}
+		if stale, globErr := filepath.Glob(filepath.Join(appDataDir(), "updates", "nyairo-update-*.exe")); globErr == nil {
+			for _, f := range stale {
+				_ = os.Remove(f)
+			}
 		}
 		gUpd.ready = "" // 每次检查都丢掉上次下载好的包，避免装到旧东西
 		gUpd.progress = 0
@@ -176,6 +182,8 @@ func (d *Desktop) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
 	gUpd.mu.Lock()
 	path := gUpd.ready
 	phase := gUpd.phase
+	expectedSHA := gUpd.status.SHA256
+	expectedSize := gUpd.status.Size
 
 	if phase != "ready" || path == "" {
 		gUpd.mu.Unlock()
@@ -188,9 +196,10 @@ func (d *Desktop) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
 	gUpd.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "installing": true})
 
-	if err := InstallUpdate(path); err != nil {
+	if err := InstallVerifiedUpdate(path, expectedSHA, expectedSize); err != nil {
 		gUpd.mu.Lock()
 		gUpd.phase = "error"
+		gUpd.ready = ""
 		gUpd.err = shortErr(err)
 		gUpd.mu.Unlock()
 	}

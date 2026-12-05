@@ -8,6 +8,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -118,6 +119,35 @@ func (d *Desktop) handleInstall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "started": true})
 }
 
+var coreReleaseDownloadBaseURL = "https://github.com/L1AN929/nyairo/releases/download"
+
+func fetchVerifiedCoreReleaseSHA256(version, keyHex string) (string, error) {
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return "", fmt.Errorf("缺少后端版本号")
+	}
+	base := strings.TrimRight(coreReleaseDownloadBaseURL, "/")
+	shaURL := fmt.Sprintf("%s/%s/nyairo-%s.zip.sha256", base, version, version)
+	sigURL := shaURL + ".sig"
+	client := newUpdateHTTPClient(20 * time.Second)
+	shaRaw, err := fetchManifestWithClient(shaURL, client)
+	if err != nil {
+		return "", fmt.Errorf("无法读取后端校验文件：%w", err)
+	}
+	sigRaw, err := fetchManifestWithClient(sigURL, client)
+	if err != nil {
+		return "", fmt.Errorf("无法读取后端校验签名：%w", err)
+	}
+	if err := verifySignedManifest(shaRaw, sigRaw, keyHex); err != nil {
+		return "", fmt.Errorf("后端校验文件发布签名无效：%w", err)
+	}
+	fields := strings.Fields(string(stripBOM(shaRaw)))
+	if len(fields) == 0 || !isValidSHA256Hex(fields[0]) {
+		return "", fmt.Errorf("后端校验文件格式无效")
+	}
+	return strings.ToLower(fields[0]), nil
+}
+
 // runInstall 逐步执行 bootstrap，把每一步的结果写进 gInstall。
 func (d *Desktop) runInstall() {
 	script, err := bootstrapScript(d.cfg)
@@ -131,12 +161,29 @@ func (d *Desktop) runInstall() {
 	}
 
 	env := map[string]string{
-		"NYAIRO_ROOT":            d.cfg.Root,
-		"NYAIRO_PROFILE":         d.cfg.Profile,
+		"NYAIRO_ROOT":    d.cfg.Root,
+		"NYAIRO_PROFILE": d.cfg.Profile,
 		// 装的是官方发布包，不是某个 git 标签：
 		// 标签只在"从本地仓库导出"时用，普通用户走不到那条路。
-		"NYAIRO_RELEASE_VERSION": "v1.0.0",
+		"NYAIRO_RELEASE_VERSION": "v1.0.1",
 		"NYAIRO_API_PORT":        itoa(d.cfg.Port),
+	}
+
+	if strings.TrimSpace(os.Getenv("NYAIRO_LOCAL_SRC")) == "" &&
+		strings.TrimSpace(os.Getenv("NYAIRO_EXPECTED_SHA256")) == "" &&
+		updatePublisherKeyHex != "" {
+		gInstall.set("source", "running", "正在核对官方后端发行签名…")
+		verifiedSHA, sigErr := fetchVerifiedCoreReleaseSHA256("v1.0.1", updatePublisherKeyHex)
+		if sigErr != nil {
+			gInstall.set("source", "fail", shortErr(sigErr))
+			gInstall.mu.Lock()
+			gInstall.running = false
+			gInstall.status = "fail"
+			gInstall.err = "步骤 source 失败"
+			gInstall.mu.Unlock()
+			return
+		}
+		env["NYAIRO_EXPECTED_SHA256"] = verifiedSHA
 	}
 
 	failed := ""

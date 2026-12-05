@@ -8,7 +8,7 @@
 ;   · 卸载入口默认拉起 nyairo.exe --uninstall-ui 无边框可视化安全卸载向导
 
 #define AppName "nyairo"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #define AppPublisher "nyairo"
 #define AppURL "https://nyairo.com"
 #define AppExe "nyairo.exe"

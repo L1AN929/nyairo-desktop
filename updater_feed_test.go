@@ -114,6 +114,7 @@ func TestUpdateFeedWindowsValidation(t *testing.T) {
 }
 
 func TestUpdateFeedSignedWindowsThroughDownloadAPI(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +203,8 @@ func TestUpdateFeedDownloadEnforcesSignedSize(t *testing.T) {
 	for _, chunked := range []bool{false, true} {
 		for _, size := range []int64{int64(len(payload) - 1), int64(len(payload) + 1)} {
 			dir := t.TempDir()
+			ladDir := t.TempDir()
+			t.Setenv("LOCALAPPDATA", ladDir)
 			t.Setenv("TMP", dir)
 			t.Setenv("TEMP", dir)
 			t.Setenv("TMPDIR", dir)
@@ -218,7 +221,11 @@ func TestUpdateFeedDownloadEnforcesSignedSize(t *testing.T) {
 			}
 			entries, err := os.ReadDir(dir)
 			if err != nil || len(entries) != 0 {
-				t.Fatalf("size mismatch left installer behind: %v, %v", entries, err)
+				t.Fatalf("size mismatch left installer in TMP: %v, %v", entries, err)
+			}
+			updEntries, err := os.ReadDir(filepath.Join(ladDir, "nyairo", "updates"))
+			if (err != nil && !os.IsNotExist(err)) || len(updEntries) != 0 {
+				t.Fatalf("size mismatch left installer in private updates dir: %v, %v", updEntries, err)
 			}
 		}
 	}
@@ -237,5 +244,67 @@ func TestUpdateFeedAPIPreservesActiveOperation(t *testing.T) {
 				t.Fatalf("active %s operation overwritten: %+v", phase, snapshot)
 			}
 		}
+	}
+}
+
+func TestFetchVerifiedCoreReleaseSHA256AndPreInstallVerify(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(public)
+	digest := strings.Repeat("b", 64)
+	shaContent := []byte(digest + "  nyairo-v1.0.1.zip\n")
+	sigContent := ed25519.Sign(private, shaContent)
+	tamperSig := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.0.1/nyairo-v1.0.1.zip.sha256":
+			_, _ = w.Write(shaContent)
+		case "/v1.0.1/nyairo-v1.0.1.zip.sha256.sig":
+			if tamperSig {
+				bad := append([]byte(nil), sigContent...)
+				bad[0] ^= 1
+				_, _ = w.Write(bad)
+				return
+			}
+			_, _ = w.Write(sigContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origBase := coreReleaseDownloadBaseURL
+	coreReleaseDownloadBaseURL = srv.URL
+	t.Cleanup(func() { coreReleaseDownloadBaseURL = origBase })
+
+	got, err := fetchVerifiedCoreReleaseSHA256("v1.0.1", pubHex)
+	if err != nil || got != digest {
+		t.Fatalf("fetchVerifiedCoreReleaseSHA256 valid = %q, %v", got, err)
+	}
+
+	tamperSig = true
+	if badGot, err := fetchVerifiedCoreReleaseSHA256("v1.0.1", pubHex); err == nil || badGot != "" {
+		t.Fatalf("tampered core sha256 sig unexpectedly passed: %q", badGot)
+	}
+
+	// Verify InstallVerifiedUpdate rejects a post-download tampered installer and removes it.
+	lad := t.TempDir()
+	t.Setenv("LOCALAPPDATA", lad)
+	instFile := filepath.Join(lad, "nyairo", "updates", "nyairo-update-test.exe")
+	if err := os.MkdirAll(filepath.Dir(instFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("good-installer-bytes")
+	sum := sha256.Sum256(payload)
+	if err := os.WriteFile(instFile, []byte("tampered-bytes-12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallVerifiedUpdate(instFile, hex.EncodeToString(sum[:]), int64(len(payload))); err == nil {
+		t.Fatalf("tampered installer unexpectedly accepted")
+	}
+	if _, statErr := os.Stat(instFile); !os.IsNotExist(statErr) {
+		t.Fatalf("tampered installer should be removed after verification failure: %v", statErr)
 	}
 }

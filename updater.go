@@ -418,7 +418,11 @@ func downloadUpdateWithClient(m UpdateManifest, onProgress func(done, total int6
 	}
 	defer r.Close()
 
-	out, err := os.CreateTemp("", "nyairo-update-*.exe")
+	updatesDir := filepath.Join(appDataDir(), "updates")
+	if err := os.MkdirAll(updatesDir, 0o700); err != nil {
+		return "", err
+	}
+	out, err := os.CreateTemp(updatesDir, "nyairo-update-*.exe")
 	if err != nil {
 		return "", err
 	}
@@ -492,9 +496,44 @@ func min(a, b int) int {
 // 否则进程退不掉，安装器会一直判定关不掉而中止。
 var gUpdating atomic.Bool
 
-func InstallUpdate(setupPath string) error {
-	if _, err := os.Stat(setupPath); err != nil {
+func verifyInstallerFile(path, expectedSHA string, expectedSize int64) error {
+	f, err := os.Open(cleanWinPath(path))
+	if err != nil {
 		return fmt.Errorf("安装包不存在")
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("安装包文件无效")
+	}
+	if expectedSize > 0 && st.Size() != expectedSize {
+		return fmt.Errorf("安装包大小与已签名清单不符")
+	}
+	expectedSHA = strings.TrimSpace(expectedSHA)
+	if expectedSHA != "" {
+		if !isValidSHA256Hex(expectedSHA) {
+			return fmt.Errorf("更新清单校验值无效")
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return err
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(got, expectedSHA) {
+			return fmt.Errorf("安装包在下载后被修改，已取消安装")
+		}
+	}
+	return nil
+}
+
+func InstallUpdate(setupPath string) error {
+	return InstallVerifiedUpdate(setupPath, "", 0)
+}
+
+func InstallVerifiedUpdate(setupPath, expectedSHA string, expectedSize int64) error {
+	if err := verifyInstallerFile(setupPath, expectedSHA, expectedSize); err != nil {
+		_ = os.Remove(setupPath)
+		return err
 	}
 
 	self, err := os.Executable()
@@ -509,29 +548,32 @@ func InstallUpdate(setupPath string) error {
 	// 日志里是 "Some applications could not be shut down"，
 	// 退出码 5，安装被回滚 —— 而且 /SILENT 下用户什么提示都看不到。
 	//
-	// 所以这里用 cmd 串三件事：等 3 秒（我们退出）→ 跑安装器 → 把程序拉起来。
-	// 这个 cmd 是独立进程，我们 os.Exit 不会带走它。
-	// 不用 exec.Command("cmd.exe","/c",长命令) —— Go 给 Windows 参数加引号的规则
-	// 和 cmd 的解析规则对不上，含空格的路径会被拆坏，结果是什么都没发生。
-	// 写一个临时 .bat 最稳，也方便用户事后排查。
-	silentFlags := strings.Join([]string{"/SILENT", "--silent-setup", "/SUPPRESSMSGBOXES", "/NORESTART"}, " ")
-	batPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "nyairo", "apply-update.bat")
+	// 所以这里用 cmd 串三件事：等 3 秒（我们退出）→ 跑安装器 → 成功则清掉临时包 → 重新拉起程序。
+	// 路径通过环境变量传递，不在 .bat 中做字符插值，防止特殊字符被批处理展开。
+	dir := appDataDir()
+	batPath := filepath.Join(dir, "apply-update.bat")
 	if err := os.MkdirAll(filepath.Dir(batPath), 0o700); err != nil {
 		return fmt.Errorf("创建更新目录失败：%w", err)
 	}
-	bat := fmt.Sprintf(`@echo off
-rem 由 nyairo 的更新流程生成：等旧进程退出 → 跑安装器 → 重新启动
+	bat := `@echo off
+rem 由 nyairo 的更新流程生成：等旧进程退出 → 跑安装器 → 成功则清理安装器 → 重新启动
 rem 安装器的详细日志在 update-install.log，出问题时先看它
 timeout /t 3 /nobreak >nul 2>&1
-start "" /wait "%s" %s /LOG="%%LOCALAPPDATA%%\nyairo\update-install.log"
-start "" "%s"
-del "%%~f0" >nul 2>&1
-`, setupPath, silentFlags, self)
+start "" /wait "%NYAIRO_UPD_SETUP%" /SILENT --silent-setup /SUPPRESSMSGBOXES /NORESTART /LOG="%NYAIRO_UPD_LOG%"
+if not errorlevel 1 del /f /q "%NYAIRO_UPD_SETUP%" >nul 2>&1
+start "" "%NYAIRO_UPD_SELF%"
+del "%~f0" >nul 2>&1
+`
 	if err := os.WriteFile(batPath, []byte(bat), 0o600); err != nil {
 		return fmt.Errorf("写更新脚本失败：%w", err)
 	}
 
 	cmd := exec.Command("cmd.exe", "/c", batPath)
+	cmd.Env = append(os.Environ(),
+		"NYAIRO_UPD_SETUP="+setupPath,
+		"NYAIRO_UPD_SELF="+self,
+		"NYAIRO_UPD_LOG="+filepath.Join(dir, "update-install.log"),
+	)
 	hideWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		return err

@@ -4148,3 +4148,166 @@ func TestV07V04NeighborhoodBuilderAndElasticPlayBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestV101BootTokenSingleUseAndPairedSessionIsolation(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	cfg := defaultConfig()
+	sup := NewSupervisor(cfg, t.TempDir())
+	d := NewDesktop(cfg, sup)
+	addr, err := d.Listen()
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() {
+		if d.srv != nil {
+			_ = d.srv.Close()
+		}
+	}()
+
+	noRedir := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. bootToken is strictly single-use; replay returns 403 and BootURL() mints a fresh one on demand.
+	firstBootURL := d.BootURL()
+	r1, err := noRedir.Get(firstBootURL)
+	if err != nil {
+		t.Fatalf("first BootURL: %v", err)
+	}
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from first BootURL, got %d", r1.StatusCode)
+	}
+	var localCookie *http.Cookie
+	for _, ck := range r1.Cookies() {
+		if ck.Name == "nyairo_session" {
+			localCookie = ck
+		}
+	}
+	if localCookie == nil {
+		t.Fatalf("missing local session cookie")
+	}
+
+	replayBoot, err := noRedir.Get(firstBootURL)
+	if err != nil {
+		t.Fatalf("replay BootURL: %v", err)
+	}
+	_ = replayBoot.Body.Close()
+	if replayBoot.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed BootURL must fail 403, got %d", replayBoot.StatusCode)
+	}
+	secondBootURL := d.BootURL()
+	if secondBootURL == firstBootURL {
+		t.Fatalf("expected fresh BootURL after consumption")
+	}
+	r2, err := noRedir.Get(secondBootURL)
+	if err != nil {
+		t.Fatalf("second BootURL: %v", err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from fresh BootURL, got %d", r2.StatusCode)
+	}
+
+	// 2. Mint paired token and exchange over pinned Tailscale host.
+	pairReq, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/v07/pair-access", strings.NewReader(`{"enable_tailscale":true}`))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Nyairo-CSRF", d.csrfToken)
+	pairReq.AddCookie(localCookie)
+	pairResp, err := noRedir.Do(pairReq)
+	if err != nil {
+		t.Fatalf("POST pair-access: %v", err)
+	}
+	var pairDoc map[string]any
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairDoc)
+	_ = pairResp.Body.Close()
+	tok, _ := pairDoc["pair_token"].(string)
+	if tok == "" {
+		t.Fatalf("missing pair_token: %+v", pairDoc)
+	}
+
+	exchReq, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/__nyairo_pair?t="+tok, nil)
+	exchReq.Host = "nyairo-box.tail1234.ts.net"
+	exchReq.Header.Set("X-Forwarded-Proto", "https")
+	exchResp, err := noRedir.Do(exchReq)
+	if err != nil {
+		t.Fatalf("GET __nyairo_pair: %v", err)
+	}
+	_ = exchResp.Body.Close()
+	if exchResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from __nyairo_pair, got %d", exchResp.StatusCode)
+	}
+	var pairedCookie *http.Cookie
+	for _, ck := range exchResp.Cookies() {
+		if ck.Name == "nyairo_session" {
+			pairedCookie = ck
+		}
+	}
+	if pairedCookie == nil {
+		t.Fatalf("missing paired cookie")
+	}
+
+	// 3. Cross-tailnet Host header must be rejected with 403 FORBIDDEN_HOST once pinned.
+	otherTS, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/version", nil)
+	otherTS.Host = "other-node.evil999.ts.net"
+	otherTS.Header.Set("Origin", "https://other-node.evil999.ts.net")
+	otherTS.AddCookie(pairedCookie)
+	otherTSResp, err := noRedir.Do(otherTS)
+	if err != nil {
+		t.Fatalf("other tailnet GET: %v", err)
+	}
+	_ = otherTSResp.Body.Close()
+	if otherTSResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign .ts.net host, got %d", otherTSResp.StatusCode)
+	}
+
+	// 4. Paired session is blocked from all local admin/config/log/channel/update/pair-mint routes.
+	blocked := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/config", ""},
+		{http.MethodPost, "/api/config", `{}`},
+		{http.MethodGet, "/api/logs?name=desktop", ""},
+		{http.MethodGet, "/api/soul", ""},
+		{http.MethodGet, "/api/channels", ""},
+		{http.MethodPost, "/api/install", `{}`},
+		{http.MethodPost, "/api/update/check", `{}`},
+		{http.MethodGet, "/api/v05/lan-mobile", ""},
+		{http.MethodPost, "/api/v07/pair-access", `{}`},
+		{http.MethodPost, "/api/quit", `{}`},
+		{http.MethodGet, "/api/v07/desk/../config", ""},
+	}
+	for _, tc := range blocked {
+		var bodyReader *strings.Reader
+		if tc.body != "" {
+			bodyReader = strings.NewReader(tc.body)
+		} else {
+			bodyReader = strings.NewReader("")
+		}
+		var req *http.Request
+		if tc.method == http.MethodGet {
+			req, _ = http.NewRequest(tc.method, "http://"+addr+tc.path, nil)
+		} else {
+			req, _ = http.NewRequest(tc.method, "http://"+addr+tc.path, bodyReader)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Nyairo-CSRF", d.csrfToken)
+		}
+		req.Host = "nyairo-box.tail1234.ts.net"
+		req.Header.Set("Origin", "https://nyairo-box.tail1234.ts.net")
+		req.AddCookie(pairedCookie)
+		resp, err := noRedir.Do(req)
+		if err != nil {
+			t.Fatalf("paired %s %s err: %v", tc.method, tc.path, err)
+		}
+		var doc map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&doc)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || doc["reason_code"] != "DEPLOYER_LOCAL_ONLY" {
+			t.Fatalf("expected 403 DEPLOYER_LOCAL_ONLY for paired %s %s, got %d %+v", tc.method, tc.path, resp.StatusCode, doc)
+		}
+	}
+}
